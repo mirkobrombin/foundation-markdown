@@ -1,0 +1,156 @@
+package markdown
+
+// Tells what a node of a document is.
+enum Kind {
+    // The whole document.
+    Document
+    // A quote, with blocks within.
+    Quote
+    // A list, whose nodes are items.
+    List
+    // An item of a list, with blocks within.
+    Item
+    // A block of code.
+    Code
+    // A block of HTML as it was written.
+    Html
+    // A heading.
+    Heading
+    // A paragraph.
+    Paragraph
+    // A line across the page.
+    Rule
+    // A table, whose nodes are rows. The first row holds the headings.
+    Table
+    // A row of a table, whose nodes are cells.
+    Row
+    // A cell of a table.
+    Cell
+    // A footnote, with blocks within.
+    Note
+    // Words.
+    Text
+    // The end of a line that a page may show as a space.
+    SoftBreak
+    // The end of a line that a page has to show.
+    HardBreak
+    // Code between words.
+    CodeSpan
+    // A tag of HTML between words as it was written.
+    Tag
+    // Words with stress.
+    Emphasis
+    // Words with strong stress.
+    Strong
+    // Words that were struck out.
+    Strike
+    // A link around words.
+    Link
+    // A picture, whose nodes are the words to show in place of it.
+    Image
+    // A sign in the text that leads to a footnote.
+    NoteLink
+}
+
+// Tells on which side the words of a cell are.
+enum Side {
+    // The table does not say.
+    Any
+    // On the left.
+    Left
+    // In the middle.
+    Middle
+    // On the right.
+    Right
+}
+
+fn sideOf(code u64) Side {
+    if code == 1 return .Left
+    if code == 2 return .Middle
+    if code == 3 return .Right
+    .Any
+}
+
+fn copyNumber(from u64) u64 {
+    from
+}
+
+fn codeOf(kind Kind) u64 {
+    match kind {
+        Document: 0
+        Quote: 1
+        List: 2
+        Item: 3
+        Code: 4
+        Html: 5
+        Heading: 6
+        Paragraph: 7
+        Rule: 8
+        Table: 9
+        Row: 10
+        Cell: 11
+        Note: 12
+        Text: 13
+        SoftBreak: 14
+        HardBreak: 15
+        CodeSpan: 16
+        Tag: 17
+        Emphasis: 18
+        Strong: 19
+        Strike: 20
+        Link: 21
+        Image: 22
+        NoteLink: 23
+    }
+}
+
+fn kindOf(code u64) Kind {
+    const kinds = [
+        Kind.Document,
+        Kind.Quote,
+        Kind.List,
+        Kind.Item,
+        Kind.Code,
+        Kind.Html,
+        Kind.Heading,
+        Kind.Paragraph,
+        Kind.Rule,
+        Kind.Table,
+        Kind.Row,
+        Kind.Cell,
+        Kind.Note,
+        Kind.Text,
+        Kind.SoftBreak,
+        Kind.HardBreak,
+        Kind.CodeSpan,
+        Kind.Tag,
+        Kind.Emphasis,
+        Kind.Strong,
+        Kind.Strike,
+        Kind.Link,
+        Kind.Image,
+        Kind.NoteLink
+    ]
+    kinds[usize.From(code)]
+}
+
+@total
+fn bitOf(value bool) u64 {
+    if value return 1
+    0
+}
+
+// Tells whether a block takes other blocks within.
+fn holdsBlocks(kind Kind) bool {
+    kind == .Document || kind == .Quote || kind == .Item || kind == .Note
+}
+
+fn canHold(kind Kind, inner Kind) bool {
+    if kind == .List return inner == .Item
+    holdsBlocks(kind) && inner != .Item
+}
+
+// Tells whether a block takes the rest of its lines as they are.
+fn takesLines(kind Kind) bool {
+    kind == .Paragraph || kind == .Code || kind == .Html
+}

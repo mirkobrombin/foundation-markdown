@@ -1,0 +1,290 @@
+package markdown
+
+import octets
+import std.text
+import unicode
+import vec
+
+methods parser {
+    // Tells whether an address without signs may start at the place, given the
+    // sign there.
+    fn startsLink(self, code u64) bool {
+        if code != 104 && code != 119 && code != 102 return false
+        if !self.rules.HasLinks || self.brackets.Len() > 0 return false
+        addressStart(self.subject, self.place) != 0
+    }
+
+    // Makes a link of the address that starts at a place, if one does.
+    fn linkHere(&self, start usize) bool {
+        const code = lowered(self.subject.At(start))
+        if code != 104 && code != 119 && code != 102 return false
+        if !self.rules.HasLinks || self.brackets.Len() > 0 return false
+        const from = addressStart(self.subject, start)
+        if from == 0 return false
+        const isShort = from == 1
+        const domain = start if isShort else start + from
+        const size = domainSize(self.subject, domain, !isShort)
+        if size == 0 return false
+        var end = domain + size
+        while end < self.subject.Len() && isLinkSign(self.subject.At(end)) {
+            end += 1
+        }
+        end = withoutTail(self.subject, start, end)
+        if end <= start return false
+        const words = wordsIn(self.subject, start, end)
+        const scheme = "http://" if isShort else ""
+        self.addLink(scheme + words, words)
+        self.place = end
+        true
+    }
+
+    // Makes links of the mail addresses in the texts of a node.
+    fn linkMails(&self, root u64) void {
+        const texts = mailTexts(self.tree, root)
+        var at usize = 0
+        while at < texts.Len() {
+            self.linkMailsOf(texts.At(at))
+            at += 1
+        }
+    }
+
+    fn linkMailsOf(&self, node u64) void {
+        const data = octets.FromText(self.tree.textOf(node))
+        var last = node
+        var done usize = 0
+        var at usize = 0
+        while true {
+            const sign = data.Find(64, at) else {
+                break
+            }
+            at = sign + 1
+            const start = mailStart(data, done, sign)
+            var end = mailEnd(data, start, sign)
+            if start == sign || end == 0 {
+                continue
+            }
+            const from = withScheme(data, done, start)
+            if start == from + 5 {
+                end = afterResource(data, end)
+            }
+            const words = wordsIn(data, from, end)
+            const scheme = "mailto:" if from == start else ""
+            const link = self.tree.make(.Link, scheme + words)
+            const inner = self.tree.make(.Text, $words)
+            if last == node {
+                self.tree.setText(node, wordsIn(data, done, from))
+            } else {
+                last = self.addAfter(last, wordsIn(data, done, from))
+            }
+            self.tree.insertAfter(last, link)
+            self.tree.append(link, inner)
+            last = link
+            done = end
+            at = end
+        }
+        if last != node && done < data.Len() {
+            self.addAfter(last, wordsIn(data, done, data.Len()))
+        }
+        if last != node && self.tree.textOf(node) == "" {
+            self.tree.unlink(node)
+        }
+    }
+
+    // Adds a text after a node, unless it is empty.
+    fn addAfter(&self, node u64, words String) u64 {
+        if words == "" return node
+        const out = self.tree.make(.Text, text.Copy(words))
+        self.tree.insertAfter(node, out)
+        out
+    }
+}
+
+// Lists the texts with an `@` that are not within a link.
+fn mailTexts(tree Document, root u64) vec.Words {
+    var out = vec.NewWords()
+    var depth = 0
+    tree.Each(
+        root,
+        fn(node u64, isStart bool) void capture(&out, &depth, tree) {
+            const kind = tree.Kind(node)
+            if kind == .Link {
+                depth += 1 if isStart else -1
+            }
+            const isFree = kind == .Text && depth == 0
+            if isFree && text.Contains(tree.textOf(node), "@") {
+                out.Push(node)
+            }
+        }
+    )
+    out
+}
+
+// Tells what starts an address: 1 for `www.`, or the size of `https://` and
+// the like, or 0.
+fn addressStart(data octets.Octets, at usize) usize {
+    const before = characterBefore(data, at)
+    if data.Holds(octets.FromText("www."), at) {
+        const isOpen = before == 42 || before == 95 || before == 126 ||
+            before == 40 || isSpace(before)
+        return 1 if isOpen else 0
+    }
+    if isLetter(before) return 0
+    if holdsWord(data, at, "ftp://") return 6
+    if holdsWord(data, at, "https://") return 8
+    if holdsWord(data, at, "http://") return 7
+    0
+}
+
+// Tells whether an address may go on with a sign.
+fn isLinkSign(code u64) bool {
+    code != 60 && !isSpace(code)
+}
+
+fn isHostSign(code u64) bool {
+    if code < 128 return code == 45 || isWord(code)
+    !(isWideSpace(code) || unicode.IsPunctuation(code))
+}
+
+// Returns the size of the name of a host, or 0 when it is none.
+fn domainSize(data octets.Octets, start usize, isShort bool) usize {
+    var at = start
+    var points = 0
+    // Count the `_` in the last part of the name and in the one before it,
+    // where names cannot have them.
+    var before = 0
+    var last = 0
+    while at < data.Len() {
+        const code = characterAt(data, at)
+        if code == 46 {
+            before = last
+            last = 0
+            points += 1
+        }
+        if code == 95 {
+            last += 1
+        }
+        if code != 46 && code != 95 && !isHostSign(code) {
+            break
+        }
+        at += widthOf(code)
+    }
+    const isBroken = before + last > 0 && points <= 10
+    if isBroken || (points == 0 && !isShort) return 0
+    at - start
+}
+
+@total
+fn widthOf(code u64) usize {
+    if code < 0x80 return 1
+    if code < 0x800 return 2
+    if code < 0x10000 return 3
+    4
+}
+
+// Takes signs off the end of an address that belong to the words around it.
+fn withoutTail(data octets.Octets, start usize, last usize) usize {
+    var open = 0
+    var close = 0
+    var at = start
+    while at < last {
+        const code = data.At(at)
+        open += 1 if code == 40 else 0
+        close += 1 if code == 41 else 0
+        at += 1
+    }
+    var end = last
+    while end > start {
+        const code = data.At(end - 1)
+        if code == 41 {
+            if close <= open return end
+            close -= 1
+            end -= 1
+            continue
+        }
+        if code == 59 {
+            end = withoutReference(data, start, end)
+            continue
+        }
+        if !isTail(code) return end
+        end -= 1
+    }
+    end
+}
+
+fn isTail(code u64) bool {
+    const isFirst = code == 63 || code == 33 || code == 46 || code == 44
+    const isLast = code == 58 || code == 42 || code == 95 || code == 126
+    isFirst || isLast || code == 39 || code == 34
+}
+
+// Takes `&name;` off the end, or only the semicolon.
+fn withoutReference(data octets.Octets, start usize, end usize) usize {
+    var at = end - 1
+    while at > start && isLetter(data.At(at - 1)) {
+        at -= 1
+    }
+    const isName = at < end - 1 && at > start && data.At(at - 1) == 38
+    at - 1 if isName else end - 1
+}
+
+// Finds where the name before an `@` starts.
+fn mailStart(data octets.Octets, start usize, sign usize) usize {
+    var at = sign
+    while at > start && isMailName(data.At(at - 1)) {
+        at -= 1
+    }
+    at
+}
+
+fn isMailName(code u64) bool {
+    const isSign = code == 46 || code == 43 || code == 45 || code == 95
+    isWord(code) || isSign
+}
+
+// Finds the end of a mail address, or returns 0 when it is none.
+fn mailEnd(data octets.Octets, start usize, sign usize) usize {
+    var at = sign + 1
+    var points = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        const isPoint = code == 46 && isWord(codeAt(data, at + 1))
+        if !isPoint && !isWord(code) && code != 45 && code != 95 {
+            break
+        }
+        points += 1 if isPoint else 0
+        at += 1
+    }
+    const isOver = codeAt(data, at) != 64
+    if points == 0 || !isOver || !isLetter(data.At(at - 1)) return 0
+    withoutTail(data, start, at)
+}
+
+// Finds `mailto:` or `xmpp:` before a mail address.
+fn withScheme(data octets.Octets, start usize, at usize) usize {
+    if startsScheme(data, start, at, "mailto:") return at - 7
+    if startsScheme(data, start, at, "xmpp:") return at - 5
+    at
+}
+
+fn startsScheme(
+    data octets.Octets,
+    start usize,
+    at usize,
+    scheme String
+) bool {
+    const size = octets.FromText(scheme).Len()
+    if at < start + size || !holdsWord(data, at - size, scheme) return false
+    const from = at - size
+    from == start || !isWord(data.At(from - 1))
+}
+
+// Goes past what an address of XMPP may have after its host.
+fn afterResource(data octets.Octets, start usize) usize {
+    if codeAt(data, start) != 47 return start
+    var at = start + 1
+    while isMailName(codeAt(data, at)) || codeAt(data, at) == 64 {
+        at += 1
+    }
+    const end = withoutTail(data, start, at)
+    end if end > start + 1 else start
+}

@@ -1,0 +1,202 @@
+package markdown
+
+import entities
+import octets
+import unicode
+
+fn wordsOf(data octets.Octets) String {
+    const out = data.Text() else {
+        panic("text is broken")
+    }
+    out
+}
+
+fn wordsIn(data octets.Octets, start usize, end usize) String {
+    wordsOf(data.Part(start, end))
+}
+
+// Returns a byte, or zero past the end. Texts hold no zero.
+fn codeAt(data octets.Octets, at usize) u64 {
+    if at >= data.Len() return 0
+    data.At(at)
+}
+
+@total
+fn isBlank(code u64) bool {
+    code == 32 || code == 9
+}
+
+@total
+fn isSpace(code u64) bool {
+    code == 32 || (code >= 9 && code <= 13)
+}
+
+@total
+fn isDigit(code u64) bool {
+    code >= 48 && code <= 57
+}
+
+@total
+fn isLetter(code u64) bool {
+    (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+}
+
+@total
+fn isWord(code u64) bool {
+    isDigit(code) || isLetter(code)
+}
+
+// Tells whether a sign of ASCII is punctuation, which a backslash can turn
+// into itself.
+@total
+fn isMark(code u64) bool {
+    code > 32 && code < 127 && !isDigit(code) && !isLetter(code)
+}
+
+@total
+fn lowered(code u64) u64 {
+    if code >= 65 && code <= 90 return code + 32
+    code
+}
+
+fn isPunctuation(code u64) bool {
+    if code < 128 return isMark(code)
+    unicode.IsPunctuation(code) || unicode.IsSymbol(code)
+}
+
+fn isWideSpace(code u64) bool {
+    if code < 128 return isSpace(code)
+    unicode.Category(code) == "Zs"
+}
+
+// Reads the character that starts at a byte.
+fn characterAt(data octets.Octets, at usize) u64 {
+    const first = codeAt(data, at)
+    if first < 128 return first
+    const second = codeAt(data, at + 1) & 63
+    if first < 224 return ((first & 31) << 6) | second
+    const upper = (second << 6) | (codeAt(data, at + 2) & 63)
+    if first < 240 return ((first & 15) << 12) | upper
+    ((first & 7) << 18) | (upper << 6) | (codeAt(data, at + 3) & 63)
+}
+
+// Reads the character that ends right before a byte.
+fn characterBefore(data octets.Octets, at usize) u64 {
+    if at == 0 return 10
+    var start = at - 1
+    while start > 0 && data.At(start) >= 128 && data.At(start) < 192 {
+        start -= 1
+    }
+    characterAt(data, start)
+}
+
+// Tells whether a word of small letters is at a place, in any case.
+fn holdsWord(data octets.Octets, at usize, word String) bool {
+    const wanted = octets.FromText(word)
+    if at + wanted.Len() > data.Len() return false
+    var index usize = 0
+    while index < wanted.Len() {
+        if lowered(data.At(at + index)) != wanted.At(index) return false
+        index += 1
+    }
+    true
+}
+
+// Finds the first of some signs of the same sort: how many follow each other.
+fn runOf(data octets.Octets, at usize, end usize) usize {
+    const sign = codeAt(data, at)
+    var index = at
+    while index < end && data.At(index) == sign {
+        index += 1
+    }
+    index - at
+}
+
+fn trimmed(data octets.Octets, start usize, end usize) octets.Octets {
+    var from = start
+    var to = end
+    while from < to && isSpace(data.At(from)) {
+        from += 1
+    }
+    while to > from && isSpace(data.At(to - 1)) {
+        to -= 1
+    }
+    data.Part(from, to)
+}
+
+// Reads a reference such as `&eacute;` or `&#233;`. Only those with their
+// semicolon count here.
+fn referenceAt(data octets.Octets, at usize) Option<entities.Match> {
+    if codeAt(data, at + 1) == 35 return numberAt(data, at)
+    const found = entities.Reference(data, at, false) else {
+        return .None
+    }
+    if !found.IsClosed return .None
+    .Some(found)
+}
+
+fn numberAt(data octets.Octets, at usize) Option<entities.Match> {
+    const isHex = lowered(codeAt(data, at + 2)) == 120
+    const start = at + 3 if isHex else at + 2
+    const most usize = 6 if isHex else 7
+    var number u64 = 0
+    var end = start
+    while end < start + most && isDigitOf(codeAt(data, end), isHex) {
+        const digit = lowered(data.At(end))
+        const value = digit - 48 if digit < 58 else digit - 87
+        number = number * 16 + value if isHex else number * 10 + value
+        end += 1
+    }
+    if end == start || codeAt(data, end) != 59 return .None
+    var out = octets.New()
+    out.PushCode(65533 if number == 0 else number)
+    .Some(entities.Match {
+        Text = wordsOf(out)
+        Size = end + 1 - at
+        IsClosed = true
+    })
+}
+
+@total
+fn isDigitOf(code u64, isHex bool) bool {
+    if isDigit(code) return true
+    const low = lowered(code)
+    isHex && low >= 97 && low <= 102
+}
+
+// Puts signs in place of backslashes before them and of references.
+fn unescaped(data octets.Octets) String {
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code == 92 && isMark(codeAt(data, at + 1)) {
+            out.Push(data.At(at + 1))
+            at += 2
+            continue
+        }
+        if code == 38 {
+            const size = addReference(&out, data, at)
+            at += size
+            continue
+        }
+        out.Push(code)
+        at += 1
+    }
+    wordsOf(out)
+}
+
+// Adds what a reference stands for, or the `&`, and tells how many bytes it
+// took.
+fn addReference(
+    &out octets.Octets,
+    data octets.Octets,
+    at usize
+) usize {
+    const found = referenceAt(data, at) else {
+        out.Push(38)
+        return 1
+    }
+    out.AddText(found.Text)
+    found.Size
+}

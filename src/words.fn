@@ -1,0 +1,414 @@
+package markdown
+
+import octets
+import std.text
+import vec
+
+methods parser {
+    // Reads the words of a node into nodes of their own.
+    fn readWords(&self, node u64) void {
+        self.subject = octets.FromText(self.tree.textOf(node))
+        self.tree.setText(node, "")
+        self.place = 0
+        self.owner = node
+        self.marks.Truncate(0)
+        self.lastMark = 0
+        self.brackets.Truncate(0)
+        self.stopped = 0
+        self.hasTicks = false
+        self.ticks = vec.NewWords()
+        self.ticks.Resize(81, 0)
+        self.lacksEnds = vec.NewWords()
+        self.lacksEnds.Resize(6, 0)
+        if self.rules.HasTasks {
+            self.takeTask(node)
+        }
+        while self.place < self.subject.Len() {
+            self.takeWords()
+        }
+        self.joinMarks(0)
+        self.joinTexts(node)
+        if self.rules.HasLinks {
+            self.linkMails(node)
+        }
+    }
+
+    // Takes `[x]` off the start of an item.
+    fn takeTask(&self, node u64) void {
+        const one = self.tree.of(node)
+        const item = self.tree.of(one.parent)
+        const isFirst = one.kind == .Paragraph && one.previous == 0
+        if !isFirst || item.kind != .Item return
+        const sign = lowered(codeAt(self.subject, 1))
+        const isOpen = codeAt(self.subject, 0) == 91
+        const isClosed = codeAt(self.subject, 2) == 93
+        if !isOpen || !isClosed || !isSpace(codeAt(self.subject, 3)) return
+        if sign != 32 && sign != 120 return
+        const count u64 = 2 if sign == 120 else 1
+        self.tree.change(one.parent, fn(&one facts) void capture(count) {
+            one.count = count
+        })
+        self.place = 4
+        self.skipBlanks()
+    }
+
+    // Reads what is next: a sign or the words up to one.
+    fn takeWords(&self) void {
+        const code = self.subject.At(self.place)
+        match self.signOf(code) {
+            words: self.takeText()
+            line: self.takeEnd()
+            slash: self.takeSlash()
+            tick: self.takeCode()
+            mark: self.takeMark(code)
+            open: self.takeOpen(1)
+            picture: self.takePicture()
+            close: self.takeClose()
+            tag: self.takeTag()
+            reference: self.takeReference()
+        }
+    }
+
+    fn signOf(self, code u64) sign {
+        if code > 96 {
+            const isStrike = code == 126 && self.rules.HasStrikes
+            return .mark if isStrike else .words
+        }
+        if code > 90 return highSign(code)
+        if code == 10 return .line
+        if code == 42 return .mark
+        if code == 33 return .picture
+        if code == 60 return .tag
+        if code == 38 return .reference
+        .words
+    }
+
+    // Adds a text at the end of the node.
+    fn addText(&self, $value String) u64 {
+        const node = self.tree.make(.Text, $value)
+        self.tree.append(self.owner, node)
+        node
+    }
+
+    fn addNode(&self, kind Kind, $value String) u64 {
+        const node = self.tree.make(kind, $value)
+        self.tree.append(self.owner, node)
+        node
+    }
+
+    fn takeText(&self) void {
+        const start = self.place
+        self.place += 1
+        while self.place < self.subject.Len() {
+            const code = self.subject.At(self.place)
+            if isStop(code) || self.startsLink(code) {
+                break
+            }
+            self.place += 1
+        }
+        if self.linkHere(start) return
+        var end = self.place
+        if codeAt(self.subject, end) == 10 {
+            while end > start && isBlank(self.subject.At(end - 1)) {
+                end -= 1
+            }
+        }
+        if end > start {
+            self.addText(wordsIn(self.subject, start, end))
+        }
+    }
+
+    // Reads the end of a line. After two spaces it is a hard one.
+    fn takeEnd(&self) void {
+        const at = self.place
+        const isHard = at > 1 && self.subject.At(at - 1) == 32 &&
+            self.subject.At(at - 2) == 32
+        self.addNode(.HardBreak if isHard else .SoftBreak, "")
+        self.place += 1
+        self.skipBlanks()
+    }
+
+    fn skipBlanks(&self) void {
+        while isBlank(codeAt(self.subject, self.place)) {
+            self.place += 1
+        }
+    }
+
+    fn takeSlash(&self) void {
+        const next = codeAt(self.subject, self.place + 1)
+        self.place += 1
+        if next == 10 {
+            self.addNode(.HardBreak, "")
+            self.place += 1
+            self.skipBlanks()
+            return
+        }
+        if !isMark(next) {
+            self.addText("\\")
+            return
+        }
+        const at = self.place
+        self.addText(wordsIn(self.subject, at, at + 1))
+        self.place += 1
+    }
+
+    fn takeReference(&self) void {
+        var out = octets.New()
+        const size = addReference(&out, self.subject, self.place)
+        self.place += size
+        self.addText(wordsOf(out))
+    }
+
+    fn takeCode(&self) void {
+        const start = self.place
+        const size = runOf(self.subject, start, self.subject.Len())
+        self.place += size
+        const close = self.closingTicks(size) else {
+            self.addText(wordsIn(self.subject, start, start + size))
+            return
+        }
+        self.addNode(.CodeSpan, codeWords(self.subject, self.place, close))
+        self.place = close + size
+    }
+
+    // Finds the next run of just as many backticks. What it sees on the way it
+    // keeps, so that no part of the words is searched over and over.
+    fn closingTicks(&self, size usize) Option<usize> {
+        if size > 80 return .None
+        const seen = usize.From(self.ticks.At(size))
+        if self.hasTicks && seen < self.place return .None
+        var at = self.place
+        while at < self.subject.Len() {
+            if self.subject.At(at) != 96 {
+                at += 1
+                continue
+            }
+            const count = runOf(self.subject, at, self.subject.Len())
+            if count < 81 {
+                self.ticks.Set(count, u64.From(at))
+            }
+            if count == size return .Some(at)
+            at += count
+        }
+        self.hasTicks = true
+        .None
+    }
+
+    fn takePicture(&self) void {
+        const isNote = self.rules.HasNotes &&
+            codeAt(self.subject, self.place + 2) == 94
+        if !isNote && codeAt(self.subject, self.place + 1) == 91 {
+            self.takeOpen(2)
+            return
+        }
+        self.place += 1
+        self.addText("!")
+    }
+
+    // Reads an address or a tag between `<` and `>`.
+    fn takeTag(&self) void {
+        const start = self.place
+        const size = addressSize(self.subject, start)
+        if size > 0 {
+            const inner = wordsIn(self.subject, start + 1, start + size - 1)
+            self.addLink(inner, inner)
+            self.place += size
+            return
+        }
+        const mail = mailSize(self.subject, start)
+        if mail > 0 {
+            const inner = wordsIn(self.subject, start + 1, start + mail - 1)
+            self.addLink("mailto:" + inner, inner)
+            self.place += mail
+            return
+        }
+        const tag = self.wholeTag() else {
+            self.place += 1
+            self.addText("<")
+            return
+        }
+        self.addNode(.Tag, wordsIn(self.subject, start, start + tag))
+        self.place += tag
+    }
+
+    fn addLink(&self, address String, words String) void {
+        const link = self.addNode(.Link, text.Copy(address))
+        const inner = self.tree.make(.Text, text.Copy(words))
+        self.tree.append(link, inner)
+    }
+
+    // Returns the size of the tag of any sort at the place.
+    fn wholeTag(&self) Option<usize> {
+        const at = self.place
+        const next = codeAt(self.subject, at + 1)
+        if next == 63 return self.tagUpTo(0, "?>", 2)
+        if next != 33 return tagSize(self.subject, at, self.subject.Len())
+        const sort = commentSort(self.subject, at + 2)
+        if sort == 4 return self.tagUpTo(1, ">", 2)
+        if sort == 5 return self.tagUpTo(2, "]]>", 9)
+        if sort == 2 return self.wholeComment()
+        .None
+    }
+
+    fn wholeComment(&self) Option<usize> {
+        const next = codeAt(self.subject, self.place + 4)
+        if next == 62 return .Some(5)
+        const second = codeAt(self.subject, self.place + 5)
+        if next == 45 && second == 62 return .Some(6)
+        self.tagUpTo(3, "-->", 4)
+    }
+
+    // Finds the end of a tag. Once an end does not follow, no later tag of the
+    // same sort has one either.
+    fn tagUpTo(
+        &self,
+        sort usize,
+        end String,
+        from usize
+    ) Option<usize> {
+        if self.lacksEnds.At(sort) == 1 return .None
+        const wanted = octets.FromText(end)
+        const at = self.subject.FindPart(wanted, self.place + from) else {
+            self.lacksEnds.Set(sort, 1)
+            return .None
+        }
+        .Some(at + wanted.Len() - self.place)
+    }
+
+    // Makes one text of those that follow each other.
+    fn joinTexts(&self, root u64) void {
+        const texts = brokenTexts(self.tree, root)
+        var at usize = 0
+        while at < texts.Len() {
+            self.joinFrom(texts.At(at))
+            at += 1
+        }
+    }
+
+    fn joinFrom(&self, node u64) void {
+        var words = octets.New()
+        words.AddText(self.tree.textOf(node))
+        var next = self.tree.of(node).next
+        while next != 0 && self.tree.Kind(next) == .Text {
+            const one = self.tree.of(next)
+            words.AddText(self.tree.textOf(next))
+            self.tree.setText(next, "")
+            self.tree.unlink(next)
+            next = one.next
+        }
+        self.tree.setText(node, wordsOf(words))
+    }
+}
+
+// Lists the first texts of those that follow each other.
+fn brokenTexts(tree Document, root u64) vec.Words {
+    var out = vec.NewWords()
+    tree.Each(root, fn(node u64, isStart bool) void capture(&out, tree) {
+        const one = tree.of(node)
+        const isFirst = one.previous == 0 || tree.Kind(one.previous) != .Text
+        const isJoined = one.next != 0 && tree.Kind(one.next) == .Text
+        if isStart && one.kind == .Text && isFirst && isJoined {
+            out.Push(node)
+        }
+    })
+    out
+}
+
+fn highSign(code u64) sign {
+    if code == 91 return .open
+    if code == 92 return .slash
+    if code == 93 return .close
+    if code == 95 return .mark
+    if code == 96 return .tick
+    .words
+}
+
+// Tells what a sign between words may start.
+enum sign {
+    words
+    line
+    slash
+    tick
+    mark
+    open
+    picture
+    close
+    tag
+    reference
+}
+
+@total
+fn isStop(code u64) bool {
+    const isFirst = code == 10 || code == 33 || code == 38 || code == 42
+    const isLast = code == 60 || code == 126 || code == 91 || code == 92
+    isFirst || isLast || code == 93 || code == 95 || code == 96
+}
+
+// Returns the words of code: ends of lines are spaces, and a space on both
+// sides does not count.
+fn codeWords(data octets.Octets, start usize, end usize) String {
+    var out = octets.New()
+    var hasWords = false
+    var at = start
+    while at < end {
+        const code = data.At(at)
+        hasWords = hasWords || (code != 32 && code != 10)
+        out.Push(32 if code == 10 else code)
+        at += 1
+    }
+    const size = out.Len()
+    const isWide = size > 1 && out.At(0) == 32 && out.At(size - 1) == 32
+    if hasWords && isWide return wordsIn(out, 1, size - 1)
+    wordsOf(out)
+}
+
+// Returns the size of an address such as `<https://example.com>`, or 0.
+fn addressSize(data octets.Octets, start usize) usize {
+    if !isLetter(codeAt(data, start + 1)) return 0
+    var at = start + 2
+    while isSchemeSign(codeAt(data, at)) {
+        at += 1
+    }
+    const size = at - start - 1
+    if size < 2 || size > 32 || codeAt(data, at) != 58 return 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code == 62 return at + 1 - start
+        if code == 60 || code < 33 return 0
+        at += 1
+    }
+    0
+}
+
+fn isSchemeSign(code u64) bool {
+    isWord(code) || code == 43 || code == 45 || code == 46
+}
+
+// Returns the size of a mail address such as `<a@example.com>`, or 0.
+fn mailSize(data octets.Octets, start usize) usize {
+    var at = start + 1
+    while isMailSign(codeAt(data, at)) {
+        at += 1
+    }
+    if at == start + 1 || codeAt(data, at) != 64 return 0
+    while true {
+        const label = at + 1
+        at = label
+        while isWord(codeAt(data, at)) || codeAt(data, at) == 45 {
+            at += 1
+        }
+        const isLong = at - label > 63 || at == label
+        if isLong || data.At(label) == 45 || data.At(at - 1) == 45 return 0
+        if codeAt(data, at) == 62 return at + 1 - start
+        if codeAt(data, at) != 46 return 0
+    }
+    0
+}
+
+fn isMailSign(code u64) bool {
+    if isWord(code) return true
+    const isFirst = code == 33 || (code >= 35 && code <= 39) || code == 42
+    const isMiddle = code == 43 || (code >= 45 && code <= 47) || code == 61
+    const isLast = code == 63 || code == 94 || code == 95 || code == 96
+    isFirst || isMiddle || isLast || (code >= 123 && code <= 126)
+}

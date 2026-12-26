@@ -1,0 +1,325 @@
+package markdown
+
+import octets
+import std.parse
+
+// What the sign before an item says.
+struct bullet {
+    // Holds `-`, `+` or `*`, or what follows a number.
+    sign u64
+    number u64
+    // Counts the signs.
+    size usize
+}
+
+methods parser {
+    // Opens the block that starts at the next sign, if one does.
+    fn start(&self, container u64) opening {
+        if self.isBlank return .none
+        if self.indent > 3 return self.startIndented()
+        if self.peek(self.next) == 62 return self.startQuote()
+        self.startOther(container)
+    }
+
+    fn startOther(&self, container u64) opening {
+        const code = self.peek(self.next)
+        if isLetter(code) || code > 127 return .none
+        if code == 35 return self.startHeading()
+        if code == 96 || code == 126 return self.startFence()
+        if code == 60 return self.startHtml(container)
+        if code == 91 return self.startNote()
+        self.startRow(container)
+    }
+
+    // Opens the block of a line that has to be read further to know it.
+    fn startRow(&self, container u64) opening {
+        if self.startUnderline(container) return .leaf
+        if self.startRule() return .leaf
+        if self.startItem(container) return .holder
+        if self.startTable(container) return .leaf
+        .none
+    }
+
+    // Tells whether one more block may go into those that are open. Without an
+    // end to this, a line of `>` alone could make a page that nothing shows.
+    fn hasRoom(self) bool {
+        self.depth < 200
+    }
+
+    fn startIndented(&self) opening {
+        if self.tree.Kind(self.tip) == .Paragraph return .none
+        self.skipColumns(4)
+        self.closeUnmatched()
+        self.open(.Code)
+        .leaf
+    }
+
+    fn startQuote(&self) opening {
+        if !self.hasRoom() return .none
+        self.followQuote()
+        self.closeUnmatched()
+        self.open(.Quote)
+        .holder
+    }
+
+    fn startHeading(&self) opening {
+        const size = runOf(self.data, self.next, self.end)
+        const after = self.next + size
+        const isOver = after >= self.end || isBlank(self.peek(after))
+        if size > 6 || !isOver return .none
+        self.closeUnmatched()
+        const node = self.open(.Heading)
+        const level = u64.From(size)
+        self.tree.change(node, fn(&one facts) void capture(level) {
+            one.level = level
+        })
+        self.words = headingWords(self.data, after, self.end)
+        self.skipLine()
+        .leaf
+    }
+
+    fn startFence(&self) opening {
+        const sign = self.peek(self.next)
+        const size = runOf(self.data, self.next, self.end)
+        if size < 3 return .none
+        if sign == 96 && hasSign(self.data, self.next + size, self.end, 96) {
+            return .none
+        }
+        self.closeUnmatched()
+        const node = self.open(.Code)
+        const count = u64.From(size)
+        const offset = u64.From(self.indent)
+        self.tree.change(
+            node,
+            fn(&one facts) void capture(sign, count, offset) {
+                one.sign = sign
+                one.count = count
+                one.offset = offset
+            }
+        )
+        self.skipSpaces()
+        self.skip(size)
+        .leaf
+    }
+
+    fn startHtml(&self, container u64) opening {
+        const sort = htmlSort(self.data, self.next, self.end)
+        if sort == 0 return .none
+        if sort == 7 {
+            const isLazy = !self.isAllMatched &&
+                self.tree.Kind(self.tip) == .Paragraph
+            if isLazy || self.tree.Kind(container) == .Paragraph {
+                return .none
+            }
+        }
+        self.closeUnmatched()
+        const node = self.open(.Html)
+        self.tree.change(node, fn(&one facts) void capture(sort) {
+            one.level = sort
+        })
+        .leaf
+    }
+
+    fn endsHtml(self, node u64) bool {
+        const sort = self.tree.of(node).level
+        if sort > 5 return false
+        htmlEnds(self.data, self.offset, self.end, sort)
+    }
+
+    // Turns a paragraph into a heading when the line is only `=` or `-`.
+    fn startUnderline(&self, container u64) bool {
+        if self.tree.Kind(container) != .Paragraph return false
+        const sign = self.peek(self.next)
+        if sign != 61 && sign != 45 return false
+        const size = runOf(self.data, self.next, self.end)
+        if !isBlankFrom(self.data, self.next + size, self.end) return false
+        self.takeTargets()
+        const left = trimmed(self.words, 0, self.words.Len())
+        if left.IsEmpty() return false
+        self.words = left
+        const level u64 = 1 if sign == 61 else 2
+        self.tree.change(container, fn(&one facts) void capture(level) {
+            one.kind = .Heading
+            one.level = level
+        })
+        self.skipLine()
+        true
+    }
+
+    fn startRule(&self) bool {
+        const sign = self.peek(self.next)
+        if sign != 42 && sign != 45 && sign != 95 return false
+        var count = 0
+        var at = self.next
+        while at < self.end {
+            const code = self.data.At(at)
+            if code != sign && !isBlank(code) return false
+            count += 1 if code == sign else 0
+            at += 1
+        }
+        if count < 3 return false
+        self.closeUnmatched()
+        self.open(.Rule)
+        self.skipLine()
+        true
+    }
+
+    fn startItem(&self, container u64) bool {
+        const found = bulletAt(self.data, self.next, self.end) else {
+            return false
+        }
+        const after = self.next + found.size
+        if self.tree.Kind(container) == .Paragraph {
+            const isFirst = found.number == 1
+            if !isFirst || isBlankFrom(self.data, after, self.end) return false
+        }
+        if !self.hasRoom() return false
+        const offset = u64.From(self.indent)
+        const padding = u64.From(self.skipBullet(found.size))
+        self.closeUnmatched()
+        const list = self.tree.of(self.tip)
+        if list.kind != .List || list.sign != found.sign {
+            const node = self.open(.List)
+            self.setBullet(node, found, offset, padding)
+        }
+        const item = self.open(.Item)
+        self.setBullet(item, found, offset, padding)
+        true
+    }
+
+    fn setBullet(
+        &self,
+        node u64,
+        from bullet,
+        offset u64,
+        padding u64
+    ) void {
+        const sign = from.sign
+        const isItem = self.tree.Kind(node) == .Item
+        const count u64 = 0 if isItem else from.number
+        self.tree.change(
+            node,
+            fn(&one facts) void capture(sign, count, offset, padding) {
+                one.sign = sign
+                one.count = count
+                one.offset = offset
+                one.padding = padding
+            }
+        )
+    }
+
+    // Goes past the sign of an item and the spaces after it. It returns how
+    // far the lines of the item have to be from its sign.
+    fn skipBullet(&self, size usize) usize {
+        self.skipSpaces()
+        self.skipColumns(size)
+        const column = self.column
+        const offset = self.offset
+        while self.column < column + 5 && isBlank(self.peek(self.offset)) {
+            self.skipColumns(1)
+        }
+        const width = self.column - column
+        const isOver = self.offset >= self.end
+        if width >= 1 && width < 5 && !isOver return size + width
+        self.column = column
+        self.offset = offset
+        self.isCut = false
+        if isBlank(self.peek(self.offset)) {
+            self.skipColumns(1)
+        }
+        size + 1
+    }
+
+    // Opens a footnote at `[^name]:`.
+    fn startNote(&self) opening {
+        if !self.rules.HasNotes || !self.hasRoom() return .none
+        if self.peek(self.next + 1) != 94 return .none
+        var end = self.next + 2
+        while end < self.end && isNoteSign(self.data.At(end)) {
+            end += 1
+        }
+        const isName = end > self.next + 2 && self.peek(end) == 93
+        if !isName || self.peek(end + 1) != 58 return .none
+        const name = wordsIn(self.data, self.next + 2, end)
+        self.closeUnmatched()
+        const node = self.open(.Note)
+        const key = keyOf(octets.FromText(name))
+        if !self.notes.Has(key) {
+            discardNumber(self.notes.Set($key, node))
+        }
+        self.tree.setText(node, $name)
+        self.offset = end + 2
+        const width = end + 2 - self.next
+        self.column += width
+        self.isCut = false
+        self.look()
+        self.skipSpaces()
+        .holder
+    }
+}
+
+fn discardNumber(old Option<u64>) void {
+    // The number that was there before is of no use.
+    discard old
+}
+
+fn isNoteSign(code u64) bool {
+    code != 93 && !isSpace(code)
+}
+
+fn hasSign(
+    data octets.Octets,
+    start usize,
+    end usize,
+    sign u64
+) bool {
+    var at = start
+    while at < end {
+        if data.At(at) == sign return true
+        at += 1
+    }
+    false
+}
+
+// Returns the words of a heading without the signs that may close it.
+fn headingWords(
+    data octets.Octets,
+    start usize,
+    end usize
+) octets.Octets {
+    const all = trimmed(data, start, end)
+    var size = all.Len()
+    while size > 0 && all.At(size - 1) == 35 {
+        size -= 1
+    }
+    if size == 0 return octets.New()
+    if !isBlank(all.At(size - 1)) return all
+    trimmed(all, 0, size)
+}
+
+// Reads the sign before an item, such as `-` or `12.`.
+fn bulletAt(data octets.Octets, start usize, end usize) Option<bullet> {
+    const first = codeAt(data, start)
+    var at = start
+    while at < end && at < start + 10 && isDigit(data.At(at)) {
+        at += 1
+    }
+    const isSign = first == 42 || first == 43 || first == 45
+    const digits = at - start
+    if !isSign && (digits == 0 || digits > 9 || at >= end) return .None
+    const sign = data.At(at)
+    if !isSign && sign != 41 && sign != 46 return .None
+    if at + 1 < end && !isBlank(data.At(at + 1)) return .None
+    var number u64 = 1
+    if !isSign {
+        number = numberOf(wordsIn(data, start, at))
+    }
+    .Some(bullet { sign = sign number = number size = digits + 1 })
+}
+
+fn numberOf(digits String) u64 {
+    const out = parse.U64(digits) else {
+        return 0
+    }
+    out
+}

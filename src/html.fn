@@ -1,0 +1,182 @@
+package markdown
+
+import octets
+
+// Tells which sort of block of HTML starts at a `<`, from 1 to 7 as the
+// standard counts them, or 0.
+fn htmlSort(data octets.Octets, at usize, end usize) u64 {
+    const next = codeAt(data, at + 1)
+    if next == 33 return commentSort(data, at + 2)
+    if next == 63 return 3
+    const isClosing = next == 47
+    const start = at + 2 if isClosing else at + 1
+    var last = start
+    while last < end && isWord(data.At(last)) {
+        last += 1
+    }
+    const after = codeAt(data, last)
+    const isOver = after == 0 || isSpace(after) || after == 62
+    const name = wordsIn(data, start, last)
+    if !isClosing && isOver && isRaw(name) return 1
+    const isShort = after == 47 && codeAt(data, last + 1) == 62
+    if (isOver || isShort) && isBlockTag(name) return 6
+    const size = tagSize(data, at, end) else {
+        return 0
+    }
+    if isBlankFrom(data, at + size, end) return 7
+    0
+}
+
+fn commentSort(data octets.Octets, at usize) u64 {
+    if codeAt(data, at) == 45 && codeAt(data, at + 1) == 45 return 2
+    if isLetter(codeAt(data, at)) return 4
+    if data.Holds(octets.FromText("[CDATA["), at) return 5
+    0
+}
+
+// Tells whether a tag holds words that are no HTML.
+fn isRaw(name String) bool {
+    isOneOf(name, ["script", "pre", "textarea", "style"])
+}
+
+fn isOneOf(name String, names [String]) bool {
+    const data = octets.FromText(name)
+    for one in names {
+        if holdsWord(data, 0, one) {
+            const wanted = octets.FromText(one)
+            if wanted.Len() == data.Len() return true
+        }
+    }
+    false
+}
+
+fn isBlockTag(name String) bool {
+    isOneOf(name, [
+            "address", "article", "aside", "base", "basefont", "blockquote",
+            "body", "caption", "center", "col", "colgroup", "dd", "details",
+            "dialog", "dir", "div", "dl", "dt", "fieldset", "figcaption",
+            "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3",
+            "h4", "h5", "h6", "head", "header", "hr", "html", "iframe",
+            "legend", "li", "link", "main", "menu", "menuitem", "nav",
+            "noframes", "ol", "optgroup", "option", "p", "param", "search",
+            "section", "summary", "table", "tbody", "td", "tfoot", "th",
+            "thead", "title", "tr", "track", "ul"
+        ])
+}
+
+// Tells whether a block of HTML of the first five sorts ends on a line.
+fn htmlEnds(
+    data octets.Octets,
+    start usize,
+    end usize,
+    sort u64
+) bool {
+    const line = data.Part(start, end)
+    if sort == 1 return holdsRawEnd(line)
+    if sort == 2 return holdsPart(line, "-->")
+    if sort == 3 return holdsPart(line, "?>")
+    if sort == 4 return holdsPart(line, ">")
+    holdsPart(line, "]]>")
+}
+
+fn holdsPart(line octets.Octets, part String) bool {
+    line.FindPart(octets.FromText(part), 0).IsSome()
+}
+
+fn holdsRawEnd(line octets.Octets) bool {
+    var at usize = 0
+    while at < line.Len() {
+        if line.At(at) == 60 && isRawEnd(line, at) return true
+        at += 1
+    }
+    false
+}
+
+fn isRawEnd(line octets.Octets, at usize) bool {
+    const names = ["</script>", "</pre>", "</textarea>", "</style>"]
+    for name in names {
+        if holdsWord(line, at, name) return true
+    }
+    false
+}
+
+// Returns the size of the tag that starts at a `<`, if it is a whole one.
+fn tagSize(data octets.Octets, start usize, end usize) Option<usize> {
+    const isClosing = codeAt(data, start + 1) == 47
+    var at = start + 2 if isClosing else start + 1
+    if at >= end || !isLetter(data.At(at)) return .None
+    while at < end && (isWord(data.At(at)) || data.At(at) == 45) {
+        at += 1
+    }
+    if !isClosing {
+        at = afterSettings(data, at, end)
+    }
+    at = afterSpaces(data, at, end)
+    if !isClosing && at < end && data.At(at) == 47 {
+        at += 1
+    }
+    if at >= end || data.At(at) != 62 return .None
+    .Some(at + 1 - start)
+}
+
+fn afterSpaces(data octets.Octets, start usize, end usize) usize {
+    var at = start
+    while at < end && isSpace(data.At(at)) {
+        at += 1
+    }
+    at
+}
+
+// Goes past the attributes of a tag, as far as they are right.
+fn afterSettings(data octets.Octets, start usize, end usize) usize {
+    var at = start
+    while true {
+        const name = afterSpaces(data, at, end)
+        if name == at || name >= end || !startsName(data.At(name)) return at
+        var last = name
+        while last < end && isNameSign(data.At(last)) {
+            last += 1
+        }
+        at = last
+        const equals = afterSpaces(data, at, end)
+        if equals < end && data.At(equals) == 61 {
+            const value = afterSpaces(data, equals + 1, end)
+            const after = afterValue(data, value, end)
+            // Without a value the tag is broken: `=` cannot follow a name.
+            if after == value return at
+            at = after
+        }
+    }
+    at
+}
+
+fn startsName(code u64) bool {
+    isLetter(code) || code == 95 || code == 58
+}
+
+fn isNameSign(code u64) bool {
+    startsName(code) || isDigit(code) || code == 46 || code == 45
+}
+
+fn isBareSign(code u64) bool {
+    const isQuote = code == 34 || code == 39 || code == 96
+    code > 32 && !isQuote && (code < 60 || code > 62)
+}
+
+// Goes past the value of an attribute, or stays when there is none.
+fn afterValue(data octets.Octets, start usize, end usize) usize {
+    const first = codeAt(data, start)
+    if start >= end return start
+    if first == 34 || first == 39 {
+        const close = data.Find(first, start + 1) else {
+            return start
+        }
+        if close >= end return start
+        return close + 1
+    }
+    var at = start
+    while at < end && isBareSign(data.At(at)) {
+        at += 1
+    }
+    at
+}

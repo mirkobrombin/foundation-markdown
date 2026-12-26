@@ -1,0 +1,16 @@
+format foundation.lock/v1
+root markdown 0.1.0
+target linux
+package entities 0.1.0 sha256:3966a069f3ab6cdf556b8a57828541f4754a609ea7a69a4888640c345fc34e73 registry foundation
+package octets 0.1.3 sha256:4eff367334839570fa89b55923ba8adbcb88f894d3c4af7f65eea86f004575cf registry foundation
+package tree 0.1.0 sha256:0a31e5d7e48c754ebdc6b12938e9a07a6d1a12bb7f5a1ddc23315632c5693b30 registry foundation
+package unicode 0.1.3 sha256:a5228407e66682624c017305500abde33e6552c584e77e0c2489d03b32d38352 registry foundation
+package vec 0.1.3 sha256:b6a526821706771e865f4e45cd5e50c9e7b7e1ea757f58741f7233b5cd1fd30c registry foundation
+edge entities octets
+edge markdown entities
+edge markdown octets
+edge markdown tree
+edge markdown unicode
+edge markdown vec
+edge tree vec
+edge unicode vec

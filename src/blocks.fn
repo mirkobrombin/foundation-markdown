@@ -1,0 +1,580 @@
+package markdown
+
+import octets
+import std.text
+import vec
+
+// Tells what a line does to a block that is open.
+enum step {
+    // The line goes on with the block.
+    goes
+    // The block ends before the line.
+    ends
+    // The line was used up.
+    done
+}
+
+// Tells what starts at a place of a line.
+enum opening {
+    // Nothing.
+    none
+    // A block that holds others.
+    holder
+    // A block that holds words, or nothing.
+    leaf
+}
+
+// An address that a text gives a name to.
+struct target {
+    address String
+    title String
+}
+
+fn copyTarget(from target) target {
+    target { address = text.Copy(from.address) title = text.Copy(from.title) }
+}
+
+// Reads a text line by line into blocks, then the words within them.
+struct parser {
+    tree Document
+    rules Rules
+    data octets.Octets
+    // Hold where the line ends and the place within it. Tabs reach to the next
+    // column that four divides.
+    end usize
+    offset usize
+    column usize
+    // Tells whether only a part of the tab at the place was used.
+    isCut bool
+    // Hold the first place that is not a space, as `look` found it.
+    next usize
+    nextColumn usize
+    indent usize
+    isBlank bool
+    // Counts the lines.
+    line u64
+    // Hold the innermost open block, now and before the line.
+    tip u64
+    oldTip u64
+    // Holds the last block that the line goes on with.
+    matched u64
+    isAllMatched bool
+    // Counts the open blocks.
+    depth usize
+    // Holds the words of the innermost block.
+    words octets.Octets
+    // Holds the sides of the columns of the open table.
+    sides vec.Words
+    // Counts the cells that rows lacked.
+    lacking usize
+    targets vec.Map<target>
+    // Counts the bytes that uses of the targets may still add, so that a small
+    // text does not become a huge page.
+    budget usize
+    notes vec.Map<u64>
+    noteCount u64
+    // Holds the nodes whose words are still to be read.
+    leaves vec.Words
+
+    // Hold the words that are read, the place within them and the node that
+    // they belong to.
+    subject octets.Octets
+    place usize
+    owner u64
+    marks vec.Rows
+    lastMark u64
+    brackets vec.Rows
+    // Counts the first brackets that are around a link.
+    stopped usize
+    // Hold where runs of backticks of each length were seen last.
+    ticks vec.Words
+    hasTicks bool
+    // Tell which ends of tags are known not to follow.
+    lacksEnds vec.Words
+
+    // Finds the next sign that is not a space.
+    fn look(&self) void {
+        var at = self.offset
+        var column = self.column
+        while at < self.end && isBlank(self.data.At(at)) {
+            column = columnAfter(column, self.data.At(at) == 9)
+            at += 1
+        }
+        self.isBlank = at >= self.end
+        self.next = at
+        self.nextColumn = column
+        self.indent = column - self.column
+    }
+
+    // Returns the sign at a place of the line, or zero past its end.
+    fn peek(self, at usize) u64 {
+        if at >= self.end return 0
+        self.data.At(at)
+    }
+
+    // Goes on by a number of signs.
+    fn skip(&self, count usize) void {
+        var left = count
+        while left > 0 && self.offset < self.end {
+            const isTab = self.data.At(self.offset) == 9
+            self.column = columnAfter(self.column, isTab)
+            self.offset += 1
+            self.isCut = false
+            left -= 1
+        }
+    }
+
+    // Goes on by a number of columns, which may end within a tab.
+    fn skipColumns(&self, count usize) void {
+        var left = count
+        while left > 0 && self.offset < self.end {
+            const isTab = self.data.At(self.offset) == 9
+            const width = columnAfter(self.column, isTab) - self.column
+            self.isCut = width > left
+            const used = left if self.isCut else width
+            self.column += used
+            left -= used
+            if !self.isCut {
+                self.offset += 1
+            }
+        }
+    }
+
+    fn skipSpaces(&self) void {
+        self.offset = self.next
+        self.column = self.nextColumn
+        self.isCut = false
+    }
+
+    fn skipLine(&self) void {
+        self.offset = self.end
+        self.isCut = false
+    }
+
+    // Adds the rest of the line to the open block.
+    fn keepLine(&self) void {
+        if self.isCut {
+            var room = columnAfter(self.column, true) - self.column
+            self.offset += 1
+            self.isCut = false
+            while room > 0 {
+                self.words.Push(32)
+                room -= 1
+            }
+        }
+        self.words.AddPart(self.data, self.offset, self.end)
+        self.words.Push(10)
+    }
+
+    // Opens a block within the innermost one that can hold it.
+    fn open(&self, kind Kind) u64 {
+        while !canHold(self.tree.Kind(self.tip), kind) {
+            self.close(self.line - 1)
+        }
+        const node = self.tree.make(kind, "")
+        self.tree.append(self.tip, node)
+        const line = self.line
+        self.tree.change(node, fn(&one facts) void capture(line) {
+            one.isOpen = true
+            one.start = line
+        })
+        self.tip = node
+        self.depth += 1
+        self.words.Clear()
+        node
+    }
+
+    // Closes the blocks that the line does not go on with.
+    fn closeUnmatched(&self) void {
+        if self.isAllMatched return
+        while self.oldTip != self.matched {
+            self.oldTip = self.tree.of(self.oldTip).parent
+            self.close(self.line - 1)
+        }
+        self.isAllMatched = true
+    }
+
+    // Closes the innermost block, whose last line is given.
+    fn close(&self, end u64) void {
+        const node = self.tip
+        const one = self.tree.of(node)
+        self.tree.change(node, fn(&one facts) void capture(end) {
+            one.isOpen = false
+            one.end = end
+        })
+        match one.kind {
+            Paragraph: self.closeParagraph(node)
+            Heading: {
+                self.tree.setText(node, wordsOf(self.words))
+                self.leaves.Push(node)
+            }
+            Code: self.closeCode(node, one.sign != 0)
+            Html: self.closeHtml(node)
+            List: self.closeList(node)
+            Item: self.endWithLast(node)
+            Note: self.endWithLast(node)
+            _: {}
+        }
+        self.words.Clear()
+        self.depth -= 1
+        self.tip = one.parent
+    }
+
+    // Lets a block end where the last one within it ends.
+    fn endWithLast(&self, node u64) void {
+        const one = self.tree.of(node)
+        var end = one.start
+        if one.last != 0 {
+            end = self.tree.of(one.last).end
+        }
+        self.tree.change(node, fn(&one facts) void capture(end) {
+            one.end = end
+        })
+    }
+
+    fn closeParagraph(&self, node u64) void {
+        self.takeTargets()
+        const left = trimmed(self.words, 0, self.words.Len())
+        if left.IsEmpty() {
+            self.tree.unlink(node)
+            return
+        }
+        self.tree.setText(node, wordsOf(left))
+        self.leaves.Push(node)
+    }
+
+    fn closeCode(&self, node u64, isFenced bool) void {
+        if isFenced {
+            const end = afterLine(self.words, lineEnd(self.words, 0))
+            const info = trimmed(self.words, 0, end)
+            self.tree.setExtra(node, unescaped(info))
+            const size = self.words.Len()
+            self.tree.setText(node, wordsIn(self.words, end, size))
+            return
+        }
+        const size = withoutEmptyLines(self.words)
+        self.tree.setText(node, wordsIn(self.words, 0, size) + "\n")
+        const lines = countLines(self.words, size)
+        self.tree.change(node, fn(&one facts) void capture(lines) {
+            one.end = one.start + lines
+        })
+    }
+
+    fn closeHtml(&self, node u64) void {
+        const size = withoutEmptyLines(self.words)
+        self.tree.setText(node, wordsIn(self.words, 0, size))
+    }
+
+    // A list is loose when an empty line is between two of its items or
+    // between two blocks right within an item.
+    fn closeList(&self, node u64) void {
+        self.endWithLast(node)
+        var isTight = true
+        var item = self.tree.of(node).first
+        while item != 0 && isTight {
+            const one = self.tree.of(item)
+            isTight = self.isJoined(one)
+            var inner = one.first
+            while inner != 0 && isTight {
+                const block = self.tree.of(inner)
+                isTight = self.isJoined(block)
+                inner = block.next
+            }
+            item = one.next
+        }
+        self.tree.change(node, fn(&one facts) void capture(isTight) {
+            one.isTight = isTight
+        })
+    }
+
+    // Tells whether no empty line is between a block and the next one.
+    fn isJoined(self, one facts) bool {
+        one.next == 0 || one.end + 1 == self.tree.of(one.next).start
+    }
+
+    // Reads a line, given where it starts and ends.
+    fn takeLine(&self, start usize, end usize) void {
+        self.line += 1
+        self.offset = start
+        self.end = end
+        self.column = 0
+        self.isCut = false
+        self.isBlank = false
+        self.oldTip = self.tip
+        if !self.matchLine() return
+        const container = self.startBlocks(self.matched)
+        const isParagraph = self.tree.Kind(self.tip) == .Paragraph
+        if !self.isAllMatched && !self.isBlank && isParagraph {
+            self.keepLine()
+            return
+        }
+        self.closeUnmatched()
+        self.takeRest(container)
+    }
+
+    // Finds the open blocks that the line goes on with. It returns false when
+    // that used up the line.
+    fn matchLine(&self) bool {
+        var container u64 = 1
+        while true {
+            const last = self.tree.links.Last(container)
+            if last == 0 || !self.tree.isOpen(last) {
+                break
+            }
+            self.look()
+            const next = self.follow(last)
+            if next == .done return false
+            if next == .ends {
+                break
+            }
+            container = last
+        }
+        self.matched = container
+        self.isAllMatched = container == self.oldTip
+        true
+    }
+
+    // Opens the blocks that start on the line and returns the innermost.
+    fn startBlocks(&self, from u64) u64 {
+        var container = from
+        const kind = self.tree.Kind(container)
+        if kind == .Code || kind == .Html return container
+        while true {
+            self.look()
+            const found = self.start(container)
+            if found == .none {
+                self.skipSpaces()
+                return container
+            }
+            container = self.tip
+            if found == .leaf return container
+        }
+        container
+    }
+
+    // Gives what is left of the line to a block.
+    fn takeRest(&self, container u64) void {
+        const kind = self.tree.Kind(container)
+        if takesLines(kind) {
+            self.keepLine()
+            if kind == .Html && self.endsHtml(container) {
+                self.close(self.line)
+            }
+            return
+        }
+        if self.offset >= self.end || self.isBlank return
+        if kind == .Table {
+            self.takeRow()
+            return
+        }
+        self.open(.Paragraph)
+        self.skipSpaces()
+        self.keepLine()
+    }
+
+    // Tells how a line goes on with an open block.
+    fn follow(&self, node u64) step {
+        const one = self.tree.of(node)
+        match one.kind {
+            List: .goes
+            Quote: self.followQuote()
+            Item: {
+                const width = usize.From(one.offset + one.padding)
+                self.followIndent(one, width)
+            }
+            Note: self.followIndent(one, 4)
+            Code: self.followCode(one)
+            Html: .ends if self.isBlank && one.level > 5 else .goes
+            Paragraph: .ends if self.isBlank else .goes
+            Table: .ends if self.isBlank else .goes
+            _: .ends
+        }
+    }
+
+    fn followQuote(&self) step {
+        if self.indent > 3 || self.peek(self.next) != 62 return .ends
+        self.skipSpaces()
+        self.skip(1)
+        if isBlank(self.peek(self.offset)) {
+            self.skipColumns(1)
+        }
+        .goes
+    }
+
+    fn followIndent(&self, one facts, width usize) step {
+        if self.isBlank {
+            if one.first == 0 return .ends
+            self.skipSpaces()
+            return .goes
+        }
+        if self.indent < width return .ends
+        self.skipColumns(width)
+        .goes
+    }
+
+    fn followCode(&self, one facts) step {
+        if one.sign == 0 {
+            if self.indent > 3 {
+                self.skipColumns(4)
+                return .goes
+            }
+            if !self.isBlank return .ends
+            self.skipSpaces()
+            return .goes
+        }
+        if self.closesFence(one) {
+            self.close(self.line)
+            return .done
+        }
+        var room = one.offset
+        while room > 0 && isBlank(self.peek(self.offset)) {
+            self.skipColumns(1)
+            room -= 1
+        }
+        .goes
+    }
+
+    fn closesFence(self, one facts) bool {
+        if self.indent > 3 || self.peek(self.next) != one.sign return false
+        const size = runOf(self.data, self.next, self.end)
+        if u64.From(size) < one.count return false
+        isBlankFrom(self.data, self.next + size, self.end)
+    }
+
+    // Closes all blocks and reads the words within them.
+    fn finish(&self) void {
+        while self.tip != 1 {
+            self.close(self.line)
+        }
+        const line = self.line
+        self.tree.change(1, fn(&one facts) void capture(line) {
+            one.isOpen = false
+            one.end = line
+        })
+        var at usize = 0
+        while at < self.leaves.Len() {
+            self.readWords(self.leaves.At(at))
+            at += 1
+        }
+    }
+}
+
+// Returns the column after a sign. A tab goes to the next one that four
+// divides.
+@total
+fn columnAfter(column usize, isTab bool) usize {
+    if isTab return column + (4 - column % 4)
+    column + 1
+}
+
+fn isBlankFrom(data octets.Octets, start usize, end usize) bool {
+    var at = start
+    while at < end {
+        if !isBlank(data.At(at)) return false
+        at += 1
+    }
+    true
+}
+
+fn lineEnd(data octets.Octets, at usize) usize {
+    var end = at
+    while end < data.Len() {
+        const code = data.At(end)
+        if code == 10 || code == 13 return end
+        end += 1
+    }
+    end
+}
+
+// Returns where the line after an end starts.
+fn afterLine(data octets.Octets, end usize) usize {
+    if end >= data.Len() return end
+    const isPair = data.At(end) == 13 && codeAt(data, end + 1) == 10
+    end + 2 if isPair else end + 1
+}
+
+// Returns how many bytes are left without the empty lines at the end, and
+// without the last end of a line.
+fn withoutEmptyLines(data octets.Octets) usize {
+    var end = data.Len()
+    var at = end
+    while at > 0 && isSpace(data.At(at - 1)) {
+        at -= 1
+        if data.At(at) == 10 {
+            end = at
+        }
+    }
+    end
+}
+
+fn countLines(data octets.Octets, end usize) u64 {
+    var out u64 = 0
+    var at usize = 0
+    while at < end {
+        if data.At(at) == 10 {
+            out += 1
+        }
+        at += 1
+    }
+    out
+}
+
+fn newParser(value String, rules Rules) parser {
+    var data = octets.FromText(value)
+    if !data.Find(0, 0).IsNone() {
+        data = withoutZeros(data)
+    }
+    const size = data.Len()
+    parser {
+        tree = newDocument()
+        rules = copyRules(rules)
+        data = data
+        end = 0
+        offset = 0
+        column = 0
+        isCut = false
+        next = 0
+        nextColumn = 0
+        indent = 0
+        isBlank = false
+        line = 0
+        tip = 1
+        oldTip = 1
+        matched = 1
+        isAllMatched = true
+        depth = 0
+        words = octets.New()
+        sides = vec.NewWords()
+        lacking = 0
+        targets = vec.NewMap<target>()
+        budget = size if size > 100000 else 100000
+        notes = vec.NewMap<u64>()
+        noteCount = 0
+        leaves = vec.NewWords()
+        subject = octets.New()
+        place = 0
+        owner = 0
+        marks = vec.NewRows(7)
+        lastMark = 0
+        brackets = vec.NewRows(5)
+        stopped = 0
+        ticks = vec.NewWords()
+        hasTicks = false
+        lacksEnds = vec.NewWords()
+    }
+}
+
+fn withoutZeros(data octets.Octets) octets.Octets {
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code == 0 {
+            out.PushCode(65533)
+        } else {
+            out.Push(code)
+        }
+        at += 1
+    }
+    out
+}

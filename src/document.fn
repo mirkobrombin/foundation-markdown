@@ -1,0 +1,330 @@
+package markdown
+
+import octets
+import std.text
+import tree
+import vec
+
+// The numbers of a node. Zero in place of a node means that there is none.
+struct facts {
+    kind Kind
+    parent u64
+    first u64
+    last u64
+    next u64
+    previous u64
+    // Hold the lines where a block starts and ends.
+    start u64
+    end u64
+    // Holds the level of a heading, the sort of a block of HTML, the side of a
+    // cell, or which link to its note a sign is.
+    level u64
+    // Holds the sign of a list or of a fence.
+    sign u64
+    // Holds the first number of a list, the size of a fence, the number of a
+    // note, or 1 for an open and 2 for a done task.
+    count u64
+    offset u64
+    padding u64
+    isOpen bool
+    isTight bool
+}
+
+fn some(node u64) Option<u64> {
+    if node == 0 return .None
+    .Some(node)
+}
+
+// A text that was read: a tree of nodes, each with a number of its own.
+struct Document {
+    links tree.Tree
+    all vec.Rows
+    // Holds the words of each node: those of a text or of code, or the address
+    // of a link.
+    texts vec.Vec<String>
+    // Holds the title of a link or what follows the fence of code.
+    extras vec.Vec<String>
+
+    // Returns the node of the whole document.
+    fn Root(self) u64 {
+        1
+    }
+
+    // Tells what a node is.
+    fn Kind(self, node u64) Kind {
+        kindOf(self.all.At(rowOf(node), 7))
+    }
+
+    // Returns the node around one.
+    fn Parent(self, node u64) Option<u64> {
+        some(self.links.Parent(node))
+    }
+
+    // Returns the first node within one.
+    fn First(self, node u64) Option<u64> {
+        some(self.links.First(node))
+    }
+
+    // Returns the node after one, in the same node around them.
+    fn Next(self, node u64) Option<u64> {
+        some(self.links.Next(node))
+    }
+
+    // Returns the words of a text, of code or of HTML, or the name of a note.
+    fn Text(self, node u64) String {
+        const kind = self.Kind(node)
+        if kind == .Link || kind == .Image return ""
+        self.textOf(node)
+    }
+
+    // Returns the address of a link or of a picture.
+    fn Address(self, node u64) String {
+        const kind = self.Kind(node)
+        if kind != .Link && kind != .Image return ""
+        self.textOf(node)
+    }
+
+    // Returns the title of a link or of a picture.
+    fn Title(self, node u64) String {
+        const kind = self.Kind(node)
+        if kind != .Link && kind != .Image return ""
+        self.extraOf(node)
+    }
+
+    // Returns the language of a block of code: the first word after its fence.
+    fn Language(self, node u64) String {
+        if self.Kind(node) != .Code return ""
+        const info = octets.FromText(self.extraOf(node))
+        var end usize = 0
+        while end < info.Len() && !isSpace(info.At(end)) {
+            end += 1
+        }
+        wordsIn(info, 0, end)
+    }
+
+    // Returns all that follows the fence of a block of code.
+    fn Info(self, node u64) String {
+        if self.Kind(node) != .Code return ""
+        self.extraOf(node)
+    }
+
+    // Returns the level of a heading, from 1 to 6, or 0.
+    fn Level(self, node u64) u64 {
+        const one = self.of(node)
+        if one.kind == .Heading return one.level
+        0
+    }
+
+    // Returns the first number of a list with numbers.
+    fn Start(self, node u64) Option<u64> {
+        const one = self.of(node)
+        const isNumbered = one.sign == 41 || one.sign == 46
+        if one.kind != .List || !isNumbered return .None
+        .Some(one.count)
+    }
+
+    // Tells whether the items of a list have no empty lines between them.
+    fn IsTight(self, node u64) bool {
+        const one = self.of(node)
+        one.kind == .List && one.isTight
+    }
+
+    // Tells whether the task of an item is done, if it has one.
+    fn IsDone(self, node u64) Option<bool> {
+        const one = self.of(node)
+        if one.kind != .Item || one.count == 0 return .None
+        .Some(one.count == 2)
+    }
+
+    // Returns the side of the words of a cell.
+    fn Side(self, node u64) Side {
+        const one = self.of(node)
+        if one.kind != .Cell return .Any
+        sideOf(one.level)
+    }
+
+    // Returns the number of a note or of a sign that leads to one.
+    fn Number(self, node u64) u64 {
+        const one = self.of(node)
+        if one.kind != .Note && one.kind != .NoteLink return 0
+        one.count
+    }
+
+    // Returns the line of the text where a block starts, from 1 on. Nodes
+    // between words have none.
+    fn Line(self, node u64) u64 {
+        self.of(node).start
+    }
+
+    // Changes the words of a text, of code or of HTML.
+    fn SetText(&self, node u64, value String) void {
+        const kind = self.Kind(node)
+        const isWords = kind == .Text || kind == .Code || kind == .CodeSpan
+        if isWords || kind == .Html || kind == .Tag {
+            self.setText(node, text.Copy(value))
+        }
+    }
+
+    // Changes the address of a link or of a picture.
+    fn SetAddress(&self, node u64, value String) void {
+        const kind = self.Kind(node)
+        if kind == .Link || kind == .Image {
+            self.setText(node, text.Copy(value))
+        }
+    }
+
+    // Takes a node with all within it out of the document.
+    fn Remove(&self, node u64) void {
+        self.links.Unlink(node)
+    }
+
+    // Visits a node and all within it. Each is visited twice: once with true
+    // before the nodes within it and once with false after them.
+    fn Each(self, node u64, visit fn(u64, bool) void) void {
+        self.links.Each(node, visit)
+    }
+
+    // Returns the words within a node, without any signs.
+    fn Words(self, node u64) String {
+        var out = octets.New()
+        self.Each(node, fn(at u64, isStart bool) void capture(&out, self) {
+            const kind = self.Kind(at)
+            if isStart && (kind == .SoftBreak || kind == .HardBreak) {
+                out.Push(32)
+            }
+            const isWords = kind == .Text || kind == .CodeSpan
+            if isStart && (isWords || kind == .Code) {
+                out.AddText(self.textOf(at))
+            }
+        })
+        wordsOf(out)
+    }
+
+    fn of(self, node u64) facts {
+        const row = rowOf(node)
+        const flags = self.all.At(row, 8)
+        facts {
+            kind = kindOf(self.all.At(row, 7))
+            parent = self.links.Parent(node)
+            first = self.links.First(node)
+            last = self.links.Last(node)
+            next = self.links.Next(node)
+            previous = self.links.Previous(node)
+            start = self.all.At(row, 0)
+            end = self.all.At(row, 1)
+            level = self.all.At(row, 2)
+            sign = self.all.At(row, 3)
+            count = self.all.At(row, 4)
+            offset = self.all.At(row, 5)
+            padding = self.all.At(row, 6)
+            isOpen = (flags & 1) != 0
+            isTight = (flags & 2) != 0
+        }
+    }
+
+    fn isOpen(self, node u64) bool {
+        (self.all.At(rowOf(node), 8) & 1) != 0
+    }
+
+    fn textOf(self, node u64) String {
+        const out = self.texts.At(rowOf(node), text.Copy) else {
+            return ""
+        }
+        out
+    }
+
+    fn extraOf(self, node u64) String {
+        const out = self.extras.At(rowOf(node), text.Copy) else {
+            return ""
+        }
+        out
+    }
+
+    fn setText(&self, node u64, $value String) void {
+        discardText(self.texts.Put(rowOf(node), $value))
+    }
+
+    fn setExtra(&self, node u64, $value String) void {
+        discardText(self.extras.Put(rowOf(node), $value))
+    }
+
+    // Changes what a node holds. Its links stay as they are.
+    fn change(&self, node u64, how fn(&facts) void) void {
+        const row = rowOf(node)
+        var one = self.of(node)
+        how(&one)
+        self.all.Set(row, 0, one.start)
+        self.all.Set(row, 1, one.end)
+        self.all.Set(row, 2, one.level)
+        self.all.Set(row, 3, one.sign)
+        self.all.Set(row, 4, one.count)
+        self.all.Set(row, 5, one.offset)
+        self.all.Set(row, 6, one.padding)
+        self.all.Set(row, 7, codeOf(one.kind))
+        self.all.Set(row, 8, bitOf(one.isOpen) + 2 * bitOf(one.isTight))
+    }
+
+    // Makes a node that is nowhere yet.
+    fn make(&self, kind Kind, $value String) u64 {
+        const row = self.all.Add()
+        self.all.Set(row, 7, codeOf(kind))
+        self.texts.Push($value)
+        self.extras.Push("")
+        self.links.Add()
+    }
+
+    fn append(&self, parent u64, node u64) void {
+        self.links.Append(parent, node)
+    }
+
+    fn insertAfter(&self, before u64, node u64) void {
+        self.links.InsertAfter(node, before)
+    }
+
+    fn unlink(&self, node u64) void {
+        self.links.Unlink(node)
+    }
+
+    // Moves the nodes after `after` up to `before`, which stays, to the end of
+    // another node. Zero means all to the end.
+    fn moveBetween(
+        &self,
+        after u64,
+        before u64,
+        into u64
+    ) void {
+        var node = self.links.Next(after)
+        while node != 0 && node != before {
+            const next = self.links.Next(node)
+            self.links.Append(into, node)
+            node = next
+        }
+    }
+}
+
+fn rowOf(node u64) usize {
+    if node == 0 {
+        panic("this node is not in the document")
+    }
+    usize.From(node - 1)
+}
+
+fn discardText($old Option<String>) void {
+    // The old text is of no use any more.
+    discard old
+}
+
+fn newDocument() Document {
+    var out = Document {
+        links = tree.New()
+        all = vec.NewRows(9)
+        texts = vec.New<String>()
+        extras = vec.New<String>()
+    }
+    const root = out.make(.Document, "")
+    out.change(root, fn(&one facts) void {
+        one.isOpen = true
+        one.start = 1
+    })
+    out
+}

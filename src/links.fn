@@ -1,0 +1,387 @@
+package markdown
+
+import octets
+import std.text
+import unicode
+
+// A `[` or `![` that may start a link.
+struct bracket {
+    node u64
+    // Holds the last run of signs before it.
+    mark u64
+    // Holds the place after it.
+    place usize
+    isImage bool
+    // A link cannot hold another one, so the brackets around one do not count.
+    isActive bool
+    // Tells whether another bracket came after it.
+    hasInner bool
+}
+
+// Something that was read, and the place after it.
+struct piece {
+    words String
+    end usize
+}
+
+methods parser {
+    fn takeOpen(&self, size usize) void {
+        const start = self.place
+        self.place += size
+        const node = self.addText(wordsIn(self.subject, start, self.place))
+        const row = self.brackets.Add()
+        if row > 0 {
+            self.brackets.Set(row - 1, 4, 1)
+        }
+        self.brackets.Set(row, 0, node)
+        self.brackets.Set(row, 1, self.lastMark)
+        self.brackets.Set(row, 2, u64.From(self.place))
+        self.brackets.Set(row, 3, bitOf(size == 2))
+    }
+
+    // Takes the last bracket off the stack.
+    fn popBracket(&self) Option<bracket> {
+        const count = self.brackets.Len()
+        if count == 0 return .None
+        const row = count - 1
+        const isImage = self.brackets.At(row, 3) == 1
+        const out = bracket {
+            node = self.brackets.At(row, 0)
+            mark = self.brackets.At(row, 1)
+            place = usize.From(self.brackets.At(row, 2))
+            isImage = isImage
+            isActive = isImage || count > self.stopped
+            hasInner = self.brackets.At(row, 4) == 1
+        }
+        self.brackets.Truncate(count - 1)
+        if self.stopped >= count {
+            self.stopped = count - 1
+        }
+        .Some(out)
+    }
+
+    // Reads a `]` and what follows it: with the bracket before them they may
+    // be a link.
+    fn takeClose(&self) void {
+        const start = self.place
+        self.place += 1
+        const open = self.popBracket() else {
+            self.addText("]")
+            return
+        }
+        if !open.isActive {
+            self.addText("]")
+            return
+        }
+        const found = self.targetAfter(open, start) else {
+            self.place = start + 1
+            if !self.takeNote(open, start) {
+                self.addText("]")
+            }
+            return
+        }
+        const kind = Kind.Image if open.isImage else Kind.Link
+        const node = self.addNode(kind, text.Copy(found.address))
+        self.tree.setExtra(node, text.Copy(found.title))
+        self.tree.moveBetween(open.node, node, node)
+        self.joinMarks(open.mark)
+        self.tree.unlink(open.node)
+        if !open.isImage {
+            self.stopBrackets()
+        }
+    }
+
+    // Lets no bracket around a link start another one.
+    fn stopBrackets(&self) void {
+        self.stopped = self.brackets.Len()
+    }
+
+    // Reads `(address "title")` or the name of a target after a `]`.
+    fn targetAfter(&self, open bracket, close usize) Option<target> {
+        const after = self.place
+        const inline = inlineTarget(self.subject, after) else {
+            return self.namedTarget(open, close)
+        }
+        self.place = inline.end
+        .Some(copyTarget(inline.target))
+    }
+
+    fn namedTarget(&self, open bracket, close usize) Option<target> {
+        const after = self.place
+        const size = labelSize(self.subject, after)
+        var key = ""
+        if size > 2 {
+            const name = self.subject.Part(after + 1, after + size - 1)
+            key = keyOf(name)
+        } else {
+            if !open.hasInner && close - open.place < 1000 {
+                key = keyOf(self.subject.Part(open.place, close))
+            }
+        }
+        if key == "" return .None
+        const found = self.targets.At(key, copyTarget) else {
+            return .None
+        }
+        const cost = octets.FromText(found.address).Len() +
+            octets.FromText(found.title).Len()
+        if cost > self.budget return .None
+        self.budget -= cost
+        self.place = after + size
+        .Some(copyTarget(found))
+    }
+
+    // Makes a sign that leads to a footnote of `[^name]`.
+    fn takeNote(&self, open bracket, close usize) bool {
+        if !self.rules.HasNotes || open.isImage return false
+        const isSign = codeAt(self.subject, open.place) == 94
+        if !isSign || close == open.place return false
+        const name = self.subject.Part(open.place + 1, close)
+        const note = self.notes.At(keyOf(name), copyNumber) else {
+            return false
+        }
+        const one = self.tree.of(note)
+        const number = one.count if one.count > 0 else self.noteCount + 1
+        if one.count == 0 {
+            self.noteCount = number
+        }
+        const uses = one.level + 1
+        self.tree.change(note, fn(&one facts) void capture(number, uses) {
+            one.count = number
+            one.level = uses
+        })
+        const sign = self.addNode(.NoteLink, self.tree.textOf(note))
+        self.tree.change(sign, fn(&one facts) void capture(number, uses) {
+            one.count = number
+            one.level = uses
+        })
+        // What stands between the brackets is the name of the note.
+        while self.lastMark != open.mark && self.lastMark != 0 {
+            self.dropMark(self.lastMark)
+        }
+        while self.tree.of(open.node).next != sign {
+            self.tree.unlink(self.tree.of(open.node).next)
+        }
+        self.tree.unlink(open.node)
+        true
+    }
+
+    // Takes the targets such as `[name]: address` off the start of the words
+    // of a paragraph.
+    fn takeTargets(&self) void {
+        var at usize = 0
+        while codeAt(self.words, at) == 91 {
+            const found = targetAt(self.words, at) else {
+                break
+            }
+            const key = text.Copy(found.key)
+            if !self.targets.Has(key) {
+                discardTarget(
+                    self.targets.Set($key, copyTarget(found.target))
+                )
+            }
+            at = found.end
+        }
+        if at > 0 {
+            self.words = self.words.Part(at, self.words.Len())
+        }
+    }
+}
+
+fn discardTarget($old Option<target>) void {
+    // The first target of a name is the one that counts.
+    discard old
+}
+
+// Returns the name of a target so that all ways to write it are the same.
+fn keyOf(name octets.Octets) String {
+    var out = octets.New()
+    const all = trimmed(name, 0, name.Len())
+    var at usize = 0
+    var isGap = false
+    while at < all.Len() {
+        const code = all.At(at)
+        at += 1
+        if isSpace(code) {
+            isGap = true
+            continue
+        }
+        if isGap {
+            out.Push(32)
+            isGap = false
+        }
+        out.Push(code)
+    }
+    unicode.Fold(wordsOf(out))
+}
+
+// Returns the size of a name such as `[a name]`, or 0.
+fn labelSize(data octets.Octets, start usize) usize {
+    if codeAt(data, start) != 91 return 0
+    var at = start + 1
+    while at < data.Len() && at - start <= 1000 {
+        const code = data.At(at)
+        if code == 93 return at + 1 - start
+        if code == 91 return 0
+        at += 2 if code == 92 else 1
+    }
+    0
+}
+
+// Goes past spaces and one end of a line at most.
+fn afterGap(data octets.Octets, start usize) usize {
+    const at = afterBlanks(data, start, data.Len())
+    if codeAt(data, at) != 10 return at
+    afterBlanks(data, at + 1, data.Len())
+}
+
+// A target that was read, and the place after it.
+struct placed {
+    key String
+    target target
+    end usize
+}
+
+// Reads `(address "title")`.
+fn inlineTarget(data octets.Octets, start usize) Option<placed> {
+    if codeAt(data, start) != 40 return .None
+    const address = addressAt(data, afterGap(data, start + 1)) else {
+        return .None
+    }
+    var end = afterGap(data, address.end)
+    var title = ""
+    if end > address.end && codeAt(data, end) != 41 {
+        const found = titleAt(data, end) else {
+            return .None
+        }
+        title = text.Copy(found.words)
+        end = afterGap(data, found.end)
+    }
+    if codeAt(data, end) != 41 return .None
+    .Some(placed {
+        key = ""
+        target = target { address = text.Copy(address.words) title = title }
+        end = end + 1
+    })
+}
+
+// Reads `[name]: address "title"` up to the end of its line.
+fn targetAt(data octets.Octets, start usize) Option<placed> {
+    const size = labelSize(data, start)
+    if size < 3 || codeAt(data, start + size) != 58 return .None
+    const key = keyOf(data.Part(start + 1, start + size - 1))
+    const from = afterGap(data, start + size + 1)
+    const isMissing = from >= data.Len()
+    if key == "" || isMissing return .None
+    const address = addressAt(data, from) else {
+        return .None
+    }
+    const gap = afterGap(data, address.end)
+    if gap > address.end {
+        const title = titleAt(data, gap) else {
+            return plainTarget(data, key, address)
+        }
+        const end = lineOver(data, title.end) else {
+            return plainTarget(data, key, address)
+        }
+        return .Some(placed {
+            key = key
+            target = target {
+                address = text.Copy(address.words)
+                title = text.Copy(title.words)
+            }
+            end = end
+        })
+    }
+    plainTarget(data, key, address)
+}
+
+fn plainTarget(
+    data octets.Octets,
+    key String,
+    address piece
+) Option<placed> {
+    const end = lineOver(data, address.end) else {
+        return .None
+    }
+    .Some(placed {
+        key = text.Copy(key)
+        target = target { address = text.Copy(address.words) title = "" }
+        end = end
+    })
+}
+
+// Returns where the next line starts if nothing is left on this one.
+fn lineOver(data octets.Octets, start usize) Option<usize> {
+    const at = afterBlanks(data, start, data.Len())
+    if at >= data.Len() return .Some(at)
+    if data.At(at) != 10 return .None
+    .Some(at + 1)
+}
+
+// Reads the address of a link, between `<` and `>` or up to a space.
+fn addressAt(data octets.Octets, start usize) Option<piece> {
+    if codeAt(data, start) == 60 return angledAddress(data, start)
+    var at = start
+    var depth = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code == 92 && isMark(codeAt(data, at + 1)) {
+            at += 2
+            continue
+        }
+        if endsAddress(code, depth) {
+            break
+        }
+        depth += depthOf(code)
+        // More brackets than these are an attack.
+        if depth > 32 return .None
+        at += 1
+    }
+    const isEmpty = at == start && codeAt(data, at) != 41
+    if depth != 0 || isEmpty return .None
+    .Some(piece { words = unescaped(data.Part(start, at)) end = at })
+}
+
+fn endsAddress(code u64, depth i32) bool {
+    code < 33 || code == 127 || (code == 41 && depth == 0)
+}
+
+@total
+fn depthOf(code u64) i32 {
+    if code == 40 return 1
+    if code == 41 return -1
+    0
+}
+
+fn angledAddress(data octets.Octets, start usize) Option<piece> {
+    var at = start + 1
+    while at < data.Len() {
+        const code = data.At(at)
+        if code == 10 || code == 60 return .None
+        if code == 62 {
+            const inner = data.Part(start + 1, at)
+            return .Some(piece { words = unescaped(inner) end = at + 1 })
+        }
+        const isKept = code == 92 && codeAt(data, at + 1) != 10
+        at += 2 if isKept else 1
+    }
+    .None
+}
+
+// Reads a title between quotes or brackets.
+fn titleAt(data octets.Octets, start usize) Option<piece> {
+    const first = codeAt(data, start)
+    if first != 34 && first != 39 && first != 40 return .None
+    const last u64 = 41 if first == 40 else first
+    var at = start + 1
+    while at < data.Len() {
+        const code = data.At(at)
+        if code == last {
+            const inner = data.Part(start + 1, at)
+            return .Some(piece { words = unescaped(inner) end = at + 1 })
+        }
+        if code == 40 && first == 40 return .None
+        at += 2 if code == 92 else 1
+    }
+    .None
+}

@@ -1,0 +1,484 @@
+package markdown
+
+import entities
+import octets
+import std.format
+import std.text
+import unicode
+import vec
+
+// Writes a document as HTML.
+struct page {
+    out octets.Octets
+    rules Rules
+    // Counts the headings of each name, so that no two have the same.
+    names vec.Map<u64>
+    // Holds how many cells of the row were written.
+    isHead bool
+
+    fn add(&self, words String) void {
+        self.out.AddText(words)
+    }
+
+    // Goes to a new line, unless one just started.
+    fn start(&self) void {
+        const size = self.out.Len()
+        if size > 0 && self.out.At(size - 1) != 10 {
+            self.out.Push(10)
+        }
+    }
+
+    fn block(&self, words String) void {
+        self.start()
+        self.out.AddText(words)
+    }
+
+    fn addSafe(&self, words String) void {
+        const data = octets.FromText(words)
+        entities.AddEncoded(&self.out, data, 0, data.Len(), "&<>\"")
+    }
+
+    fn addAddress(&self, address String, isImage bool) void {
+        if !self.rules.KeepsHtml && isProgram(address, isImage) return
+        self.addSafe(Address(address))
+    }
+
+    fn addTitle(&self, title String) void {
+        if title == "" return
+        self.add(" title=\"")
+        self.addSafe(title)
+        self.add("\"")
+    }
+
+    fn addHtml(&self, words String) void {
+        if !self.rules.KeepsHtml {
+            self.add("<!-- raw HTML omitted -->")
+            return
+        }
+        if self.rules.HasFilter {
+            self.out.Add(filtered(octets.FromText(words)))
+            return
+        }
+        self.add(words)
+    }
+
+    // Returns a name for a heading that no other one has.
+    fn nameOf(&self, words String) String {
+        const name = NameOf(words)
+        const count = self.names.At(name, copyNumber) else {
+            discardNumber(self.names.Set(text.Copy(name), 1))
+            return name
+        }
+        discardNumber(self.names.Set(text.Copy(name), count + 1))
+        const next = name + "-" + format.U64(count)
+        if self.names.Has(next) return self.nameOf(name)
+        discardNumber(self.names.Set(text.Copy(next), 1))
+        next
+    }
+}
+
+methods Document {
+    // Writes the document as HTML.
+    fn Html(self, rules Rules) String {
+        self.HtmlOf(1, rules)
+    }
+
+    // Writes a node of the document as HTML.
+    fn HtmlOf(self, root u64, rules Rules) String {
+        var page = page {
+            out = octets.New()
+            rules = copyRules(rules)
+            names = vec.NewMap<u64>()
+            isHead = false
+        }
+        var notes = vec.NewWords()
+        var node = root
+        var isStart = true
+        while true {
+            const one = self.of(node)
+            const isLeaf = one.kind == .Image || one.kind == .Note
+            if isStart {
+                self.enter(&page, node, one)
+                if one.kind == .Note && one.count > 0 {
+                    notes.Push(node)
+                }
+            }
+            if isStart && one.first != 0 && !isLeaf {
+                node = one.first
+                continue
+            }
+            self.leave(&page, node, one)
+            if node == root {
+                break
+            }
+            isStart = one.next != 0
+            node = one.next if isStart else one.parent
+        }
+        if root == 1 {
+            self.addNotes(&page, notes)
+        }
+        const done = $page
+        wordsOf(done.out)
+    }
+
+    // Writes the footnotes in the order in which the text leads to them.
+    fn addNotes(self, &page page, notes vec.Words) void {
+        if notes.IsEmpty() return
+        page.block("<section class=\"footnotes\" data-footnotes>\n<ol>\n")
+        var number u64 = 1
+        while number <= u64.From(notes.Len()) {
+            var at usize = 0
+            while self.of(notes.At(at)).count != number {
+                at += 1
+            }
+            self.addNote(&page, notes.At(at))
+            number += 1
+        }
+        page.block("</ol>\n</section>\n")
+    }
+
+    fn addNote(self, &page page, note u64) void {
+        page.block("<li id=\"fn-")
+        page.addSafe(Address(self.textOf(note)))
+        page.add("\">\n")
+        const last = self.of(note).last
+        var at = self.of(note).first
+        while at != 0 {
+            var words = self.HtmlOf(at, page.rules)
+            const isLast = at == last && self.Kind(at) == .Paragraph
+            if isLast {
+                words = withoutEnd(words)
+            }
+            page.block(words)
+            if isLast {
+                page.add(" ")
+                self.addReturns(&page, note)
+                page.add("</p>")
+            }
+            at = self.of(at).next
+        }
+        page.start()
+        if last == 0 || self.Kind(last) != .Paragraph {
+            self.addReturns(&page, note)
+        }
+        page.block("</li>\n")
+    }
+
+    // Writes the links from a note back to the signs that lead to it.
+    fn addReturns(self, &page page, note u64) void {
+        const one = self.of(note)
+        const name = Address(self.textOf(note))
+        var use u64 = 1
+        while use <= one.level {
+            var number = format.U64(one.count)
+            if use > 1 {
+                page.add(" ")
+                number += "-" + format.U64(use)
+            }
+            page.add("<a href=\"#fnref-")
+            page.addSafe(name)
+            if use > 1 {
+                page.add("-" + format.U64(use))
+            }
+            page.add("\" class=\"footnote-backref\" data-footnote-backref")
+            page.add(" data-footnote-backref-idx=\"" + number + "\"")
+            page.add(" aria-label=\"Back to reference " + number + "\">↩")
+            if use > 1 {
+                const count = format.U64(use)
+                page.add("<sup class=\"footnote-ref\">" + count + "</sup>")
+            }
+            page.add("</a>")
+            use += 1
+        }
+    }
+
+    // Writes what is before the nodes within a node.
+    fn enter(self, &page page, node u64, one facts) void {
+        match one.kind {
+            Quote: page.block("<blockquote>\n")
+            List: page.block(listTag(self, node))
+            Item: {
+                page.block("<li>")
+                if one.count == 1 {
+                    page.add("<input type=\"checkbox\" disabled=\"\" /> ")
+                }
+                if one.count == 2 {
+                    page.add("<input type=\"checkbox\" checked=\"\"")
+                    page.add(" disabled=\"\" /> ")
+                }
+            }
+            Code: self.addCode(&page, node)
+            Html: {
+                page.start()
+                page.addHtml(self.textOf(node))
+                page.start()
+            }
+            Heading: self.addHeading(&page, node, one.level)
+            Paragraph: {
+                if !self.isBare(one) {
+                    page.block("<p>")
+                }
+            }
+            Rule: page.block("<hr />\n")
+            Table: page.block("<table>\n")
+            Row: self.addRow(&page, one)
+            Cell: addCell(&page, one.level)
+            _: self.enterWords(&page, node, one)
+        }
+    }
+
+    fn enterWords(self, &page page, node u64, one facts) void {
+        match one.kind {
+            Text: page.addSafe(self.textOf(node))
+            SoftBreak: page.add("\n")
+            HardBreak: page.add("<br />\n")
+            CodeSpan: {
+                page.add("<code>")
+                page.addSafe(self.textOf(node))
+                page.add("</code>")
+            }
+            Tag: page.addHtml(self.textOf(node))
+            Emphasis: page.add("<em>")
+            Strong: page.add("<strong>")
+            Strike: page.add("<del>")
+            Link: {
+                page.add("<a href=\"")
+                page.addAddress(self.textOf(node), false)
+                page.add("\"")
+                page.addTitle(self.extraOf(node))
+                page.add(">")
+            }
+            Image: {
+                page.add("<img src=\"")
+                page.addAddress(self.textOf(node), true)
+                page.add("\" alt=\"")
+                page.addSafe(self.Words(node))
+                page.add("\"")
+                page.addTitle(self.extraOf(node))
+                page.add(" />")
+            }
+            NoteLink: self.addNoteLink(&page, node, one)
+            _: {}
+        }
+    }
+
+    // Writes what is after the nodes within a node.
+    fn leave(self, &page page, node u64, one facts) void {
+        match one.kind {
+            Quote: page.block("</blockquote>\n")
+            List: {
+                const isPlain = self.Start(node).IsNone()
+                page.block("</ul>\n" if isPlain else "</ol>\n")
+            }
+            Item: page.add("</li>\n")
+            Heading: page.add("</h" + format.U64(one.level) + ">\n")
+            Paragraph: {
+                if !self.isBare(one) {
+                    page.add("</p>\n")
+                }
+            }
+            Table: page.add("</table>\n")
+            Row: page.add(rowEnd(one))
+            Cell: page.add("</th>\n" if page.isHead else "</td>\n")
+            Emphasis: page.add("</em>")
+            Strong: page.add("</strong>")
+            Strike: page.add("</del>")
+            Link: page.add("</a>")
+            _: {}
+        }
+    }
+
+    // Tells whether a paragraph belongs to a tight list, whose words stand
+    // on their own.
+    fn isBare(self, one facts) bool {
+        const item = self.of(one.parent)
+        item.kind == .Item && self.of(item.parent).isTight
+    }
+
+    fn addHeading(self, &page page, node u64, level u64) void {
+        page.block("<h" + format.U64(level))
+        if page.rules.HasNames {
+            const name = page.nameOf(self.Words(node))
+            page.add(" id=\"")
+            page.addSafe(name)
+            page.add("\"")
+        }
+        page.add(">")
+    }
+
+    fn addCode(self, &page page, node u64) void {
+        page.block("<pre><code")
+        const language = self.Language(node)
+        if language != "" {
+            page.add(" class=\"language-")
+            page.addSafe(language)
+            page.add("\"")
+        }
+        page.add(">")
+        page.addSafe(self.textOf(node))
+        page.add("</code></pre>\n")
+    }
+
+    fn addRow(self, &page page, one facts) void {
+        page.isHead = one.previous == 0
+        if page.isHead {
+            page.add("<thead>\n")
+        }
+        if one.previous != 0 && self.of(one.previous).previous == 0 {
+            page.add("<tbody>\n")
+        }
+        page.add("<tr>\n")
+    }
+
+    fn addNoteLink(self, &page page, node u64, one facts) void {
+        const name = Address(self.textOf(node))
+        page.add("<sup class=\"footnote-ref\"><a href=\"#fn-")
+        page.addSafe(name)
+        page.add("\" id=\"fnref-")
+        page.addSafe(name)
+        if one.level > 1 {
+            page.add("-" + format.U64(one.level))
+        }
+        const number = format.U64(one.count)
+        page.add("\" data-footnote-ref>" + number + "</a></sup>")
+    }
+}
+
+fn rowEnd(one facts) String {
+    if one.previous == 0 return "</tr>\n</thead>\n"
+    if one.next == 0 return "</tr>\n</tbody>\n"
+    "</tr>\n"
+}
+
+fn listTag(from Document, node u64) String {
+    const number = from.Start(node) else {
+        return "<ul>\n"
+    }
+    if number == 1 return "<ol>\n"
+    "<ol start=\"" + format.U64(number) + "\">\n"
+}
+
+fn addCell(&page page, side u64) void {
+    page.add("<th" if page.isHead else "<td")
+    match sideOf(side) {
+        Any: page.add(">")
+        Left: page.add(" align=\"left\">")
+        Middle: page.add(" align=\"center\">")
+        Right: page.add(" align=\"right\">")
+    }
+}
+
+// Takes `</p>` and the end of the line off a paragraph.
+fn withoutEnd(words String) String {
+    const data = octets.FromText(words)
+    if data.Len() < 5 return text.Copy(words)
+    wordsIn(data, 0, data.Len() - 5)
+}
+
+// Writes an address as a page needs it: signs that it cannot hold become
+// numbers such as `%20`.
+fn Address(address String) String {
+    const data = octets.FromText(address)
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        const isDone = code == 37 && isDigitOf(codeAt(data, at + 1), true) &&
+            isDigitOf(codeAt(data, at + 2), true)
+        if isDone || isAddressSign(code) {
+            out.Push(code)
+        } else {
+            out.Push(37)
+            out.AddText(hexOf(code / 16) + hexOf(code % 16))
+        }
+        at += 1
+    }
+    wordsOf(out)
+}
+
+fn hexOf(digit u64) String {
+    const signs = [
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C",
+        "D", "E", "F"
+    ]
+    text.Copy(signs[usize.From(digit % 16)])
+}
+
+fn isAddressSign(code u64) bool {
+    if isWord(code) return true
+    const isFirst = code == 33 || code == 35 || code == 36
+    const isMiddle = (code >= 38 && code <= 47) || code == 58 || code == 59
+    const isLast = code == 61 || code == 63 || code == 64 || code == 95
+    isFirst || isMiddle || isLast || code == 126
+}
+
+// Tells whether an address would run a program or open a file.
+fn isProgram(address String, isImage bool) bool {
+    const data = octets.FromText(address)
+    const schemes = ["javascript:", "vbscript:", "file:"]
+    for scheme in schemes {
+        if holdsWord(data, 0, scheme) return true
+    }
+    if !holdsWord(data, 0, "data:") return false
+    const pictures = ["png", "gif", "jpeg", "webp"]
+    for picture in pictures {
+        const isIt = holdsWord(data, 0, "data:image/" + picture)
+        if isImage && isIt return false
+    }
+    true
+}
+
+// Makes the tags harmless that change how all after them is read.
+fn filtered(data octets.Octets) octets.Octets {
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        if data.At(at) == 60 && isFiltered(data, at + 1) {
+            out.AddText("&lt;")
+        } else {
+            out.Push(data.At(at))
+        }
+        at += 1
+    }
+    out
+}
+
+fn isFiltered(data octets.Octets, start usize) bool {
+    const isClosing = codeAt(data, start) == 47
+    const from = start + 1 if isClosing else start
+    var end = from
+    while isLetter(codeAt(data, end)) {
+        end += 1
+    }
+    const after = codeAt(data, end)
+    const isOver = after == 0 || isSpace(after) || after == 62 || after == 47
+    isOver && isOneOf(wordsIn(data, from, end), [
+            "title", "textarea", "style", "xmp", "iframe", "noembed",
+            "noframes", "script", "plaintext"
+        ])
+}
+
+// Returns the name that a page gives to a heading, as GitHub makes it: small
+// letters, with `-` for spaces and without other signs.
+fn NameOf(words String) String {
+    const data = octets.FromText(unicode.Lower(words))
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const code = characterAt(data, at)
+        if code == 32 {
+            out.Push(45)
+        }
+        if isNamePart(code) {
+            out.PushCode(code)
+        }
+        at += widthOf(code)
+    }
+    wordsOf(out)
+}
+
+fn isNamePart(code u64) bool {
+    if code < 128 return isWord(code) || code == 45 || code == 95
+    const isLetter = unicode.IsLetter(code) || unicode.IsMark(code)
+    isLetter || unicode.IsNumber(code)
+}

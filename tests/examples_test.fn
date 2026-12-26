@@ -1,0 +1,73 @@
+package markdown
+
+import octets
+import std.fs
+
+struct example {
+    name String
+    text String
+    html String
+}
+
+fn exampleOf(
+    data octets.Octets,
+    at usize,
+    split usize,
+    end usize
+) example {
+    const name = lineEnd(data, at + 6)
+    example {
+        name = wordsIn(data, at + 6, name)
+        text = wordsIn(data, name + 1, split + 1)
+        html = wordsIn(data, split + 6, end)
+    }
+}
+
+// Cuts a file of examples at its lines of `>>>>` and `@@@@`.
+fn eachExample(path String, visit fn(example) void) void {
+    const all = fs.ReadTextSync("testdata/" + path, 4194304) else {
+        panic("file is missing")
+    }
+    const data = octets.FromText("\n" + all)
+    const head = octets.FromText("\n>>>> ")
+    const middle = octets.FromText("\n@@@@\n")
+    var at usize = 0
+    while true {
+        const split = data.FindPart(middle, at + 6) else {
+            panic("example is broken")
+        }
+        const next = data.FindPart(head, split + 5) else {
+            visit(exampleOf(data, at, split, data.Len()))
+            return
+        }
+        visit(exampleOf(data, at, split, next + 1))
+        at = next
+    }
+}
+
+fn faults(path String, rules Rules) i32 {
+    var out = 0
+    eachExample(path, fn(one example) void capture(&out, rules) {
+        const got = Parse(one.text, rules).Html(rules)
+        if got != one.html {
+            out += 1
+            print(
+                "--- " + one.name + "\n" + one.text + "--- wanted\n" +
+                one.html + "--- got\n" + got
+            )
+        }
+    })
+    out
+}
+
+test "all examples of CommonMark" {
+    var rules = Plain()
+    rules.KeepsHtml = true
+    expect(faults("commonmark.txt", rules) == 0)
+}
+
+test "all examples of GitHub" {
+    var rules = GitHub()
+    rules.KeepsHtml = true
+    expect(faults("github.txt", rules) == 0)
+}

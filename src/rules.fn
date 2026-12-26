@@ -1,0 +1,86 @@
+package markdown
+
+// Tells which signs beyond plain Markdown count, and how HTML is written.
+struct Rules {
+    // Reads tables with `|` between their cells.
+    HasTables bool
+    // Reads `~~words~~` as struck out.
+    HasStrikes bool
+    // Makes links of addresses such as `www.example.com` on their own.
+    HasLinks bool
+    // Reads `[ ]` and `[x]` at the start of an item as a task.
+    HasTasks bool
+    // Reads `[^name]` as a sign that leads to a footnote.
+    HasNotes bool
+    // Gives each heading a name that links can lead to.
+    HasNames bool
+    // Keeps HTML and all addresses as they were written. Do so only with texts
+    // that you trust: they can hold programs. Otherwise HTML is left out, and
+    // so are addresses that would run one.
+    KeepsHtml bool
+    // Makes tags harmless that change how all after them is read, such as
+    // `<script>` and `<title>`, when HTML is kept.
+    HasFilter bool
+}
+
+// Returns the rules of plain Markdown, as CommonMark has them.
+fn Plain() Rules {
+    Rules {
+        HasTables = false
+        HasStrikes = false
+        HasLinks = false
+        HasTasks = false
+        HasNotes = false
+        HasNames = false
+        KeepsHtml = false
+        HasFilter = false
+    }
+}
+
+// Returns the rules of the Markdown of GitHub, with tables, tasks, footnotes,
+// links without signs and words that are struck out.
+fn GitHub() Rules {
+    Rules {
+        HasTables = true
+        HasStrikes = true
+        HasLinks = true
+        HasTasks = true
+        HasNotes = true
+        HasNames = false
+        KeepsHtml = false
+        HasFilter = true
+    }
+}
+
+fn copyRules(from Rules) Rules {
+    Rules {
+        HasTables = from.HasTables
+        HasStrikes = from.HasStrikes
+        HasLinks = from.HasLinks
+        HasTasks = from.HasTasks
+        HasNotes = from.HasNotes
+        HasNames = from.HasNames
+        KeepsHtml = from.KeepsHtml
+        HasFilter = from.HasFilter
+    }
+}
+
+// Reads a text. This never fails: every text is Markdown.
+fn Parse(value String, rules Rules) Document {
+    var from = newParser(value, rules)
+    var at usize = 0
+    while at < from.data.Len() {
+        const end = lineEnd(from.data, at)
+        from.takeLine(at, end)
+        at = afterLine(from.data, end)
+    }
+    from.finish()
+    replace from.tree with newDocument()
+}
+
+// Writes a text as HTML with the rules of GitHub. It is safe for texts of
+// strangers: HTML within them is left out.
+fn ToHtml(value String) String {
+    const rules = GitHub()
+    Parse(value, rules).Html(rules)
+}

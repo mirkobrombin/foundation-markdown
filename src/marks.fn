@@ -1,0 +1,236 @@
+package markdown
+
+import octets
+import vec
+
+// A run of `*`, `_` or `~` that may start or end words with stress. Zero in
+// place of another one means that there is none.
+struct mark {
+    sign u64
+    // Hold how many signs are left and how many there were.
+    count u64
+    whole u64
+    node u64
+    previous u64
+    next u64
+    canOpen bool
+    canClose bool
+}
+
+methods parser {
+    fn markOf(self, number u64) mark {
+        const flags = self.marks.At(usize.From(number - 1), 6)
+        mark {
+            sign = self.marks.At(usize.From(number - 1), 0)
+            count = self.marks.At(usize.From(number - 1), 1)
+            whole = self.marks.At(usize.From(number - 1), 2)
+            node = self.marks.At(usize.From(number - 1), 3)
+            previous = self.marks.At(usize.From(number - 1), 4)
+            next = self.marks.At(usize.From(number - 1), 5)
+            canOpen = (flags & 1) != 0
+            canClose = (flags & 2) != 0
+        }
+    }
+
+    fn setCount(&self, number u64, value u64) void {
+        self.marks.Set(usize.From(number - 1), 1, value)
+    }
+
+    fn setBefore(&self, number u64, value u64) void {
+        self.marks.Set(usize.From(number - 1), 4, value)
+    }
+
+    fn setAfter(&self, number u64, value u64) void {
+        self.marks.Set(usize.From(number - 1), 5, value)
+    }
+
+    fn addMark(&self, one mark) u64 {
+        const row = self.marks.Add()
+        self.marks.Set(row, 0, one.sign)
+        self.marks.Set(row, 1, one.count)
+        self.marks.Set(row, 2, one.whole)
+        self.marks.Set(row, 3, one.node)
+        self.marks.Set(row, 4, one.previous)
+        self.marks.Set(row, 5, one.next)
+        const flags = bitOf(one.canOpen) + 2 * bitOf(one.canClose)
+        self.marks.Set(row, 6, flags)
+        u64.From(row) + 1
+    }
+
+    // Reads a run of signs and tells on which sides of words it is.
+    fn takeMark(&self, sign u64) void {
+        const start = self.place
+        const size = runOf(self.subject, start, self.subject.Len())
+        const before = characterBefore(self.subject, start)
+        self.place += size
+        var after u64 = 10
+        if self.place < self.subject.Len() {
+            after = characterAt(self.subject, self.place)
+        }
+        const node = self.addText(
+            wordsIn(self.subject, start, self.place)
+        )
+        if sign == 126 && size > 2 return
+        const count = u64.From(size)
+        const previous = self.lastMark
+        const number = self.addMark(markBetween(before, after, mark {
+            sign = sign
+            count = count
+            whole = count
+            node = node
+            previous = previous
+            next = 0
+            canOpen = false
+            canClose = false
+        }))
+        self.lastMark = number
+        if previous != 0 {
+            self.setAfter(previous, number)
+        }
+    }
+
+    // Takes a run out of the row of runs.
+    fn dropMark(&self, number u64) void {
+        const one = self.markOf(number)
+        const previous = one.previous
+        const next = one.next
+        if previous != 0 {
+            self.setAfter(previous, next)
+        }
+        if next == 0 {
+            self.lastMark = previous
+        } else {
+            self.setBefore(next, previous)
+        }
+    }
+
+    // Pairs the runs after one and drops them all.
+    fn joinMarks(&self, bottom u64) void {
+        var bottoms = vec.NewWords()
+        bottoms.Resize(16, bottom)
+        var closer = self.firstAfter(bottom)
+        while closer != 0 {
+            const one = self.markOf(closer)
+            if !one.canClose {
+                closer = one.next
+                continue
+            }
+            const place = placeOf(one)
+            const opener = self.openerOf(one, bottom, bottoms.At(place))
+            if opener == 0 {
+                bottoms.Set(place, one.previous)
+                if !one.canOpen {
+                    self.dropMark(closer)
+                }
+                closer = one.next
+                continue
+            }
+            closer = self.join(opener, closer)
+        }
+        while self.lastMark != bottom && self.lastMark != 0 {
+            self.dropMark(self.lastMark)
+        }
+    }
+
+    fn firstAfter(self, bottom u64) u64 {
+        var at = self.lastMark
+        if at == bottom return 0
+        while at != 0 {
+            const previous = self.markOf(at).previous
+            if previous == bottom return at
+            at = previous
+        }
+        0
+    }
+
+    // Finds the run that starts what another one ends.
+    fn openerOf(self, closer mark, bottom u64, known u64) u64 {
+        // Later runs have larger numbers, so the known one still counts when
+        // it is gone.
+        const least = bottom if bottom > known else known
+        var at = closer.previous
+        while at > least {
+            const one = self.markOf(at)
+            if canPair(one, closer) return at
+            at = one.previous
+        }
+        0
+    }
+
+    // Puts the nodes between two runs into one of their own. It returns the
+    // run to go on with.
+    fn join(&self, opener u64, closer u64) u64 {
+        const left = self.markOf(opener)
+        const right = self.markOf(closer)
+        const isDouble = left.count > 1 && right.count > 1
+        var used u64 = 2 if isDouble else 1
+        var kind = Kind.Strong if isDouble else Kind.Emphasis
+        if left.sign == 126 {
+            used = left.count
+            kind = .Strike
+        }
+        const node = self.tree.make(kind, "")
+        self.tree.moveBetween(left.node, right.node, node)
+        self.tree.insertAfter(left.node, node)
+        // The runs in between did not find a partner.
+        self.setAfter(opener, closer)
+        self.setBefore(closer, opener)
+        self.shorten(opener, used)
+        self.shorten(closer, used)
+        if right.count == used return right.next
+        closer
+    }
+
+    // Takes signs off a run, and the run away once none are left.
+    fn shorten(&self, number u64, used u64) void {
+        const one = self.markOf(number)
+        if one.count == used {
+            self.tree.unlink(one.node)
+            self.dropMark(number)
+            return
+        }
+        const count = one.count - used
+        self.setCount(number, count)
+        const words = octets.FromText(self.tree.textOf(one.node))
+        self.tree.setText(one.node, wordsIn(words, 0, usize.From(count)))
+    }
+}
+
+// Tells from the signs around a run whether it can start and end stress.
+fn markBetween(before u64, after u64, $one mark) mark {
+    const isLeft = isFlanking(after, before)
+    const isRight = isFlanking(before, after)
+    var canOpen = isLeft
+    var canClose = isRight
+    if one.sign == 95 {
+        canOpen = isLeft && (!isRight || isPunctuation(before))
+        canClose = isRight && (!isLeft || isPunctuation(after))
+    }
+    var out = one
+    out.canOpen = canOpen
+    out.canClose = canClose
+    out
+}
+
+fn isFlanking(inner u64, outer u64) bool {
+    if isWideSpace(inner) return false
+    !isPunctuation(inner) || isWideSpace(outer) || isPunctuation(outer)
+}
+
+// Tells which runs share what is known about a lack of partners.
+fn placeOf(one mark) usize {
+    if one.sign == 126 return 12 + usize.From(one.count)
+    const rest = usize.From(one.whole % 3)
+    const side usize = 3 if one.canOpen else 0
+    const sign usize = 6 if one.sign == 95 else 0
+    sign + side + rest
+}
+
+fn canPair(opener mark, closer mark) bool {
+    if opener.sign != closer.sign || !opener.canOpen return false
+    if opener.sign == 126 return opener.count == closer.count
+    const isBoth = opener.canClose || closer.canOpen
+    const isOdd = closer.whole % 3 != 0 &&
+        (opener.whole + closer.whole) % 3 == 0
+    !(isBoth && isOdd)
+}

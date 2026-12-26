@@ -1,0 +1,172 @@
+package markdown
+
+import octets
+import vec
+
+methods parser {
+    // Turns the last line of a paragraph into the first row of a table when
+    // the line after it is a row of `---`.
+    fn startTable(&self, container u64) bool {
+        const isAfter = self.tree.Kind(container) == .Paragraph
+        if !self.rules.HasTables || !isAfter return false
+        const sides = sidesOf(self.data, self.next, self.end) else {
+            return false
+        }
+        const start = lastLine(self.words)
+        const head = self.words.Part(start, self.words.Len())
+        const cells = cellsOf(head)
+        if cells.Len() != sides.Len() return false
+        self.words.Resize(start, 0)
+        self.close(self.line - 2)
+        const node = self.open(.Table)
+        const line = self.line - 1
+        self.tree.change(node, fn(&one facts) void capture(line) {
+            one.start = line
+        })
+        self.sides = sides.Copy()
+        self.lacking = 0
+        self.addRow(cells, line)
+        self.skipLine()
+        true
+    }
+
+    // Reads the rest of the line as a row of the open table.
+    fn takeRow(&self) void {
+        const cells = cellsOf(self.data.Part(self.offset, self.end))
+        self.addRow(cells, self.line)
+    }
+
+    fn addRow(&self, cells vec.Vec<octets.Octets>, line u64) void {
+        const row = self.tree.make(.Row, "")
+        self.tree.append(self.tip, row)
+        self.tree.change(row, fn(&one facts) void capture(line) {
+            one.start = line
+            one.end = line
+        })
+        const count = self.sides.Len()
+        if cells.Len() < count {
+            self.lacking += count - cells.Len()
+        }
+        var at usize = 0
+        while at < count {
+            // A small text could otherwise ask for a huge table.
+            if at >= cells.Len() && self.lacking > 500000 return
+            self.addCell(row, cells, at, line)
+            at += 1
+        }
+    }
+
+    fn addCell(
+        &self,
+        row u64,
+        cells vec.Vec<octets.Octets>,
+        at usize,
+        line u64
+    ) void {
+        var words = ""
+        cells.Visit(at, fn(one octets.Octets) void capture(&words) {
+            words = wordsOf(one)
+        })
+        const isEmpty = words == ""
+        const cell = self.tree.make(.Cell, $words)
+        const side = self.sides.At(at)
+        self.tree.append(row, cell)
+        self.tree.change(cell, fn(&one facts) void capture(side, line) {
+            one.level = side
+            one.start = line
+            one.end = line
+        })
+        if !isEmpty {
+            self.leaves.Push(cell)
+        }
+    }
+}
+
+// Returns where the last line starts.
+fn lastLine(words octets.Octets) usize {
+    var at = words.Len()
+    if at > 0 {
+        at -= 1
+    }
+    while at > 0 && words.At(at - 1) != 10 {
+        at -= 1
+    }
+    at
+}
+
+// Reads a row such as `| :-- | --: |`.
+fn sidesOf(
+    data octets.Octets,
+    start usize,
+    end usize
+) Option<vec.Words> {
+    var out = vec.NewWords()
+    var at = start
+    if codeAt(data, at) == 124 {
+        at += 1
+    }
+    while true {
+        at = afterBlanks(data, at, end)
+        const isLeft = at < end && data.At(at) == 58
+        at += 1 if isLeft else 0
+        if at >= end || data.At(at) != 45 return .None
+        const size = runOf(data, at, end)
+        at += size
+        const isRight = at < end && data.At(at) == 58
+        at += 1 if isRight else 0
+        out.Push(sideCode(isLeft, isRight))
+        at = afterBlanks(data, at, end)
+        if at >= end return .Some(out)
+        if data.At(at) != 124 return .None
+        at = afterBlanks(data, at + 1, end)
+        if at >= end return .Some(out)
+    }
+    .None
+}
+
+fn sideCode(isLeft bool, isRight bool) u64 {
+    if isLeft && isRight return 2
+    if isLeft return 1
+    if isRight return 3
+    0
+}
+
+fn afterBlanks(data octets.Octets, start usize, end usize) usize {
+    var at = start
+    while at < end && isBlank(data.At(at)) {
+        at += 1
+    }
+    at
+}
+
+// Cuts a row into its cells. A `|` after a backslash is part of a cell.
+fn cellsOf(row octets.Octets) vec.Vec<octets.Octets> {
+    const line = trimmed(row, 0, row.Len())
+    var out = vec.New<octets.Octets>()
+    var cell = octets.New()
+    const isEdged = codeAt(line, 0) == 124
+    var at usize = 1 if isEdged else 0
+    while at < line.Len() {
+        const code = line.At(at)
+        const next = codeAt(line, at + 1)
+        at += 1
+        if code == 124 {
+            out.Push(trimmed(cell, 0, cell.Len()))
+            cell = octets.New()
+            continue
+        }
+        if code == 92 && isMark(next) {
+            if next != 124 {
+                cell.Push(92)
+            }
+            cell.Push(next)
+            at += 1
+            continue
+        }
+        cell.Push(code)
+    }
+    if !cell.IsEmpty() {
+        out.Push(trimmed(cell, 0, cell.Len()))
+    }
+    out
+}

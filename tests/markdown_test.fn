@@ -1,0 +1,271 @@
+package markdown
+
+import octets
+import std.time
+
+test "a text becomes a page" {
+    const page = ToHtml("# Hello\n\nThis is *very* ~~bad~~ **good**.\n")
+    expect(
+        page == "<h1>Hello</h1>\n" +
+        "<p>This is <em>very</em> <del>bad</del> " +
+        "<strong>good</strong>.</p>\n"
+    )
+    expect(ToHtml("") == "")
+    expect(ToHtml("\r\n \n") == "")
+    expect(ToHtml("a\r\nb\rc") == "<p>a\nb\nc</p>\n")
+}
+
+test "a page of a stranger runs nothing" {
+    const omitted = "<!-- raw HTML omitted -->"
+    expect(
+        ToHtml("a <b onclick=x>b") == "<p>a " + omitted + "b</p>\n"
+    )
+    expect(ToHtml("<script>x</script>") == omitted + "\n")
+    const none = "<p><a href=\"\">a</a></p>\n"
+    expect(ToHtml("[a](javascript:x)") == none)
+    expect(ToHtml("[a](JAVA&#115;cript:x)") == none)
+    expect(ToHtml("[a](vbscript:x)") == none)
+    expect(ToHtml("[a](data:text/html,x)") == none)
+    expect(ToHtml("[a](data:image/png;base64,x)") == none)
+    expect(ToHtml("<javascript:x>") == "<p><a href=\"\">javascript:x</a></p>\n")
+    expect(
+        ToHtml("[a](<java&#10;script:x>)") ==
+        "<p><a href=\"java%0Ascript:x\">a</a></p>\n"
+    )
+    expect(
+        ToHtml("![a](data:image/png;base64,x)") ==
+        "<p><img src=\"data:image/png;base64,x\" alt=\"a\" /></p>\n"
+    )
+    expect(
+        ToHtml("[a](\"onclick=x)") ==
+        "<p><a href=\"%22onclick=x\">a</a></p>\n"
+    )
+    expect(
+        ToHtml("```\" onclick=x\nb\n```") ==
+        "<pre><code class=\"language-&quot;\">b\n</code></pre>\n"
+    )
+}
+
+fn outline(document Document) String {
+    var out = ""
+    document.Each(1, fn(at u64, isStart bool) void capture(&out, document) {
+        if isStart && document.Level(at) > 0 {
+            out += "[" + document.Words(at) + "]"
+        }
+    })
+    out
+}
+
+test "a document tells what it holds" {
+    const text = "# One `x`\n\nWords\n\n## Two *b*\n\n3. a\n4. b\n\n" +
+        "- [x] done\n- [ ] open\n\n" +
+        "```rust ignore\nlet\n```\n\n" +
+        "| a | b |\n|:--|--:|\n| [c](d \"e\") |\n"
+    const document = Parse(text, GitHub())
+    expect(outline(document) == "[One x][Two b]")
+    var seen = ""
+    document.Each(
+        document.Root(),
+        fn(at u64, isStart bool) void capture(&seen, document) {
+            if !isStart return
+            const start = document.Start(at) else {
+                return
+            }
+            expect(start == 3 && document.Line(at) == 7)
+            expect(document.IsTight(at))
+            seen += "list "
+        }
+    )
+    expect(seen == "list ")
+    var node = firstOf(document)
+    var kinds = ""
+    while true {
+        kinds += nameOfKind(document, node)
+        const next = document.Next(node) else {
+            break
+        }
+        node = next
+    }
+    expect(kinds == "h p h l l:done:open c:rust:let\n t:left:right:d:e")
+}
+
+fn firstOf(document Document) u64 {
+    const out = document.First(1) else {
+        panic("nothing was read")
+    }
+    out
+}
+
+fn nameOfKind(from Document, node u64) String {
+    match from.Kind(node) {
+        Heading: "h "
+        Paragraph: "p "
+        List: "l" + tasksOf(from, node) + " "
+        Code: "c:" + from.Language(node) + ":" + from.Text(node) + " "
+        Table: "t" + cellsOfTable(from, node)
+        _: "?"
+    }
+}
+
+fn tasksOf(from Document, list u64) String {
+    var out = ""
+    from.Each(list, fn(at u64, isStart bool) void capture(&out, from) {
+        const isDone = from.IsDone(at) else {
+            return
+        }
+        if isStart {
+            out += ":done" if isDone else ":open"
+        }
+    })
+    out
+}
+
+fn cellsOfTable(from Document, table u64) String {
+    var out = ""
+    from.Each(table, fn(at u64, isStart bool) void capture(&out, from) {
+        const isHead = isStart && from.Line(at) == 17
+        if isHead && from.Side(at) == .Left {
+            out += ":left"
+        }
+        if isHead && from.Side(at) == .Right {
+            out += ":right"
+        }
+        if isStart && from.Kind(at) == .Link {
+            out += ":" + from.Address(at) + ":" + from.Title(at)
+        }
+    })
+    out
+}
+
+test "a document can be changed" {
+    var document = Parse("[a](b) ![c](d)\n\n---\n\ne", GitHub())
+    var links = octets.New()
+    document.Each(1, fn(at u64, isStart bool) void capture(&links, document) {
+        const isLink = document.Address(at) != ""
+        if isStart && isLink {
+            links.PushLittle(at, 8)
+        }
+    })
+    var at usize = 0
+    while at < links.Len() {
+        const node = links.Little(at, 8)
+        document.SetAddress(node, "/x/" + document.Address(node))
+        at += 8
+    }
+    const node = firstOf(document)
+    const rule = document.Next(node) else {
+        panic("a line is missing")
+    }
+    expect(document.Kind(rule) == .Rule)
+    document.Remove(rule)
+    expect(
+        document.Html(Plain()) == "<p><a href=\"/x/b\">a</a> " +
+        "<img src=\"/x/d\" alt=\"c\" /></p>\n<p>e</p>\n"
+    )
+}
+
+test "headings have names" {
+    var rules = GitHub()
+    rules.HasNames = true
+    const text = "# Über uns, *und* C++!\n# a\n# a\n# a-1\n# a_b"
+    const page = Parse(text, rules).Html(rules)
+    expect(
+        page == "<h1 id=\"über-uns-und-c\">Über uns, <em>und</em> C++!</h1>\n" +
+        "<h1 id=\"a\">a</h1>\n<h1 id=\"a-1\">a</h1>\n" +
+        "<h1 id=\"a-1-1\">a-1</h1>\n<h1 id=\"a_b\">a_b</h1>\n"
+    )
+}
+
+fn repeated(part String, count i32) String {
+    var out = octets.New()
+    var at = 0
+    while at < count {
+        out.AddText(part)
+        at += 1
+    }
+    wordsOf(out)
+}
+
+// Reads a text that would take a careless program very long.
+fn isQuick(value String) bool {
+    const start = time.MonotonicNow().Nanoseconds()
+    const page = ToHtml(value)
+    const spent = (time.MonotonicNow().Nanoseconds() - start) / 1000000
+    if spent > 5000 {
+        const data = octets.FromText(value)
+        print("slow: " + wordsOf(data.Part(0, 4)))
+    }
+    page != "" && spent <= 5000
+}
+
+test "hard runs of signs are quick" {
+    const n = 20000
+    expect(isQuick(repeated("*a **a ", n) + "b" + repeated(" a** a*", n)))
+    expect(isQuick(repeated("a_ ", n)))
+    expect(isQuick(repeated("_a ", n)))
+    expect(isQuick(repeated("*a_ ", n)))
+    expect(isQuick(repeated("*a ", n) + repeated("_a*_ ", n)))
+    expect(isQuick("a**b" + repeated("c* ", n)))
+    expect(isQuick(repeated("*", n) + "a" + repeated("*", n)))
+    expect(isQuick(repeated("~a ", n) + repeated("a~~ ", n)))
+}
+
+test "hard brackets are quick" {
+    const n = 20000
+    expect(isQuick(repeated("a]", n)))
+    expect(isQuick(repeated("[a", n)))
+    expect(isQuick(repeated("[ a_", n)))
+    expect(isQuick(repeated("[ (](", n)))
+    expect(isQuick(repeated("![[]()", n)))
+    expect(isQuick(repeated("[", n) + "a" + repeated("]", n)))
+    expect(isQuick(repeated("[a](<b", n)))
+    expect(isQuick(repeated("[a](b", n)))
+    expect(isQuick(repeated("[^a", n)))
+    expect(isQuick(repeated("[a]: u\n", n) + repeated("[a] ", n)))
+    expect(isQuick("[a]: " + repeated("u", n) + "\n" + repeated("[a] ", n)))
+}
+
+test "hard blocks are quick" {
+    const n = 20000
+    expect(isQuick(repeated("> ", n) + "a"))
+    expect(isQuick(repeated("- ", n) + "x" + repeated("\n", n)))
+    expect(isQuick(repeated(">", n) + repeated("a*", n)))
+    expect(isQuick(repeated("a\n", n)))
+    expect(isQuick("|" + repeated("x|", 2000) + "\n|" + repeated("-|", 2000) +
+            "\n" + repeated("a\n", 2000)))
+    expect(isQuick(repeated("|a|\n|-|\n", n)))
+}
+
+test "hard tags and code are quick" {
+    const n = 20000
+    expect(isQuick("</" + repeated("<!--", n)))
+    expect(isQuick("a " + repeated("<?", n)))
+    expect(isQuick("a " + repeated("<!A ", n)))
+    expect(isQuick("a " + repeated("<![CDATA[", n)))
+    expect(isQuick(repeated("a@", n)))
+    expect(isQuick(repeated("www.a", n)))
+    expect(isQuick(repeated("&amp", n)))
+    var ticks = octets.New()
+    var size = 1
+    while size < 1000 {
+        ticks.AddText("e" + repeated("`", size))
+        size += 1
+    }
+    expect(isQuick(wordsOf(ticks)))
+}
+
+test "addresses become links" {
+    expect(
+        ToHtml("[](x) a@b.cd") == "<p><a href=\"x\"></a> " +
+        "<a href=\"mailto:a@b.cd\">a@b.cd</a></p>\n"
+    )
+    expect(
+        ToHtml("[a@b.cd](x)") == "<p><a href=\"x\">a@b.cd</a></p>\n"
+    )
+    expect(
+        ToHtml("(see www.a.org/b_(c)).") == "<p>(see " +
+        "<a href=\"http://www.a.org/b_(c)\">www.a.org/b_(c)</a>).</p>\n"
+    )
+    expect(Parse("www.a.org a@b.cd", Plain()).Html(Plain()) ==
+        "<p>www.a.org a@b.cd</p>\n")
+}
