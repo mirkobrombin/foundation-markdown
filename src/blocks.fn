@@ -162,8 +162,10 @@ struct parser {
                 room -= 1
             }
         }
-        self.words.AddPart(self.data, self.offset, self.end)
-        self.words.Push(10)
+        var words = replace self.words with octets.New()
+        words.AddPart(self.data, self.offset, self.end)
+        words.Push(10)
+        self.words = words
     }
 
     // Opens a block within the innermost one that can hold it.
